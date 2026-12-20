@@ -30,6 +30,7 @@ class Seperator;
 class ServerPacket;
 struct ItemData;
 struct rdplib_connection_perf_stats_t;
+struct StanceDefinition;
 
 #include "../common/timer.h"
 #include "../common/ptimer.h"
@@ -1007,6 +1008,16 @@ public:
 	uint16 GetActiveDiscSpell() { return active_disc_spell; }
 	bool HasInstantDisc(uint16 skill_type = 0);
 
+	// Stances (#stance): persistent combat modes, one active at a time.
+	uint8 GetActiveStance() const { return active_stance; }
+	const StanceDefinition *GetActiveStanceDefinition() const;
+	bool ActivateStance(uint8 stance_id);
+	void ClearStance();
+	int32 ApplyStanceIncomingReduction(int32 damage, uint16 spell_id, EQ::skills::SkillType attack_skill) const;
+	int32 GetStanceHitChancePct() const;
+	int32 ApplyStanceHPRegenBonus(int32 regen) const;
+	int32 GetStanceOutgoingDamagePct(EQ::skills::SkillType skill) const;
+
 	void SendClientVersion();
 	void FixClientXP();
 	void SendToBoat(bool messageonly = false);
@@ -1425,6 +1436,8 @@ private:
 	bool clicky_override; // On AK, clickies with 0 casttime did not enforce any restrictions (level, regeant consumption, etc) 
 	uint8 active_disc;
 	uint16 active_disc_spell;
+	uint8 active_stance;
+	Timer stance_timer;
 	bool rested; // Has been sitting for at least 60 seconds.
 	int32 food_hp;
 	int32 drink_hp;

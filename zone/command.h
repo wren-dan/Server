@@ -181,6 +181,7 @@ void command_skilldifficulty(Client *c, const Seperator *sep);
 void command_spawn(Client *c, const Seperator *sep);
 void command_spawnfix(Client *c, const Seperator *sep);
 void command_spellinfo(Client *c, const Seperator *sep);
+void command_stance(Client *c, const Seperator *sep);
 void command_starve(Client *c, const Seperator *sep);
 void command_stun(Client *c, const Seperator *sep);
 void command_summon(Client *c, const Seperator *sep);

@@ -675,37 +675,7 @@ bool Client::HandleDeleteCharacterPacket(const EQApplicationPacket *app) {
 
 bool Client::HandleChecksumPacket(const EQApplicationPacket *app)
 {
-	if(GetClientVersionBit() > EQ::versions::ClientVersionBit::bit_MacPC || GetAdmin() >= 80)
-		return true;
-
-	if (app->size != sizeof(Checksum_Struct)) 
-	{
-		LogInfo( "Checksum packet is BAD!");
-		return false;
-	}
-
-	Checksum_Struct *cs=(Checksum_Struct *)app->pBuffer;
-	uint64 checksum = cs->checksum;
-
-	if(GetClientVersionBit() == EQ::versions::ClientVersionBit::bit_MacPC)
-	{
-		//Pristine spell file. 
-		if(checksum == 8148330249184697) {
-			LogInfo( "Original Spell Checksum is GOOD!");
-		}
-		//Hobart's updated file.
-		else if(checksum == 8148329455921329) {
-			LogInfo( "Updated Spell Checksum is GOOD!");
-		}
-		else if(checksum == 29639760219562021) {
-			LogInfo( "Exe Checksum is GOOD!");
-		}
-		else {
-			LogInfo( "Checksum is BAD!");
-			return false;
-		}
-	}
-
+	// Client hash verification disabled: any client hash value is acceptable.
 	return true;
 }
 

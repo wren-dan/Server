@@ -3446,10 +3446,16 @@ void Client::Handle_OP_Damage(const EQApplicationPacket *app)
 		return;
 	}
 	else {
-		SetHP(GetHP() - (damage * RuleR(Character, EnvironmentDamageMulipliter)));
+		const float scaled_damage = damage * RuleR(Character, EnvironmentDamageMulipliter);
+		const int damage_before_stance = static_cast<int>(scaled_damage);
+		const int final_damage = ApplyStanceIncomingReduction(
+			damage_before_stance, SPELL_UNKNOWN, static_cast<EQ::skills::SkillType>(ed->type)
+		);
+		// Keep the existing HP rounding when the environmental multiplier is fractional.
+		const int stance_reduction = damage_before_stance - final_damage;
+		SetHP(GetHP() - (scaled_damage - stance_reduction));
 
 		/* EVENT_ENVIRONMENTAL_DAMAGE */
-		int final_damage = (damage * RuleR(Character, EnvironmentDamageMulipliter));
 		std::string export_string = fmt::format(
 			"{} {} {}",
 			ed->damage,

@@ -67,7 +67,7 @@ int Mob::DoSpecialAttackDamage(Mob *defender, EQ::skills::SkillType skill, int b
 	}
 	else if (damage > 0)
 	{
-		damage = damageBonus + CalcMeleeDamage(defender, base, skill);
+		damage = CalcMeleeDamage(defender, base, skill, damageBonus);
 
 		if (damage < minDamage)
 			damage = minDamage;
@@ -1079,7 +1079,7 @@ void NPC::RangedAttack(Mob* other)
 			LogCombatDetail("Ranged attack hit [{}].", other->GetName());
 
 
-			damage = damageBonus + CalcMeleeDamage(other, baseDamage, skillInUse);
+			damage = CalcMeleeDamage(other, baseDamage, skillInUse, damageBonus);
 			damage = static_cast<int>(static_cast<double>(damage) * RuleR(Combat, ArcheryNPCMultiplier));
 			damage += damage * damage_mod / 100; //Damage modifier
 		}

@@ -2548,7 +2548,9 @@ void Mob::ApplyPeriodicHPEffects()
 
 	// the client adds up all the SE_CurrentHP 0 effects (DoT and regen) plus worn regen and then applies the pvp/self mitigation to the sum.
 	{
-		int total_CurrentHP = 0;
+		const Client *client = IsClient() ? CastToClient() : nullptr;
+		int periodic_regen = itembonuses.HPRegen;
+		int periodic_damage = 0;
 		bool firstDoTFound = false;
 		Mob *firstDoTCaster = nullptr;
 		int effect_multiplier_pct = 0;
@@ -2637,14 +2639,25 @@ void Mob::ApplyPeriodicHPEffects()
 						}
 					}
 
-					// damage is applied at the end after adding it all up
-					total_CurrentHP += effect_value;
+					// Apply stance modifiers before regeneration and damage offset each other.
+					if (effect_value < 0)
+					{
+						const int damage = -effect_value;
+						periodic_damage += client
+							? client->ApplyStanceIncomingReduction(damage, spell_id, EQ::skills::SkillEagleStrike)
+							: damage;
+					}
+					else
+					{
+						periodic_regen += effect_value;
+					}
 				}
 			}
 		}
 
-		int total_worn = itembonuses.HPRegen;
-		int hp_mod = total_worn + total_CurrentHP;
+		if (client)
+			periodic_regen = client->ApplyStanceHPRegenBonus(periodic_regen);
+		int hp_mod = periodic_regen - periodic_damage;
 
 		// this is buff + item regen
 		if (hp_mod)

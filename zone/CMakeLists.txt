@@ -60,6 +60,7 @@ SET(zone_sources
 	special_attacks.cpp
 	spell_effects.cpp
 	spells.cpp
+	stances.cpp
 	titles.cpp
 	tradeskills.cpp
 	trading.cpp
@@ -147,6 +148,7 @@ SET(zone_headers
 	sidecar_api/sidecar_api.h
 	spawn2.h
 	spawngroup.h
+	stances.h
 	string_ids.h
 	titles.h
 	trap.h
@@ -331,6 +333,7 @@ set(gm_command_sources
     gm_commands/spawn.cpp
     gm_commands/spawnfix.cpp
     gm_commands/spellinfo.cpp
+    gm_commands/stance.cpp
     gm_commands/starve.cpp
     gm_commands/stun.cpp
     gm_commands/summon.cpp

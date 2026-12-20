@@ -48,6 +48,7 @@
 #include "petitions.h"
 #include "command.h"
 #include "string_ids.h"
+#include "stances.h"
 #include "water_map.h"
 
 #include "guild_mgr.h"
@@ -294,6 +295,7 @@ Client::Client(std::unique_ptr<RDPStream> stream) : Mob(
 	gm_guild_id = 0;	
 	active_disc = 0;
 	active_disc_spell = 0;
+	active_stance = 0;
 	trapid = 0;
 	last_combine = 0;
 	combine_interval[0] = 9999;
@@ -7303,4 +7305,74 @@ void Client::CheckItemDiscoverability(uint32 item_id)
 	}
 
 	DiscoverItem(item_id);
+}
+
+// ---------------------------------------------------------------------------
+// Stances (#stance): persistent combat modes, one active at a time.
+// ---------------------------------------------------------------------------
+
+static const uint32 StanceActivationCooldownMs = 6000;
+
+const StanceDefinition *Client::GetActiveStanceDefinition() const
+{
+	if (active_stance == StanceNone)
+		return nullptr;
+	return GetStanceDefinition(active_stance);
+}
+
+int32 Client::GetStanceHitChancePct() const
+{
+	return StanceHitChancePct(active_stance);
+}
+
+int32 Client::ApplyStanceHPRegenBonus(int32 regen) const
+{
+	if (regen <= 0)
+		return regen;
+	return regen + regen * StanceHPRegenPct(active_stance) / 100;
+}
+
+int32 Client::GetStanceOutgoingDamagePct(EQ::skills::SkillType skill) const
+{
+	return StanceOutgoingDamagePct(active_stance, skill);
+}
+
+int32 Client::ApplyStanceIncomingReduction(int32 damage, uint16 spell_id, EQ::skills::SkillType attack_skill) const
+{
+	return StanceReduceIncomingDamage(damage, active_stance, spell_id, attack_skill);
+}
+
+bool Client::ActivateStance(uint8 stance_id)
+{
+	const StanceDefinition *stance = GetStanceDefinition(stance_id);
+	if (!stance)
+		return false;
+
+	if (!IsStanceAllowedForClass(stance, GetClass())) {
+		Message(Chat::Red, "Your class cannot use the %s stance.", stance->display_name);
+		return false;
+	}
+
+	if (active_stance == stance_id) {
+		Message(Chat::White, "You are already in the %s stance.", stance->display_name);
+		return false;
+	}
+
+	// 6 second cooldown between stance activations.
+	if (stance_timer.Enabled() && stance_timer.GetRemainingTime() > 0) {
+		const uint32 remaining_s = (stance_timer.GetRemainingTime() + 999) / 1000;
+		Message(Chat::White, "You must wait %u second%s before shifting your stance again.",
+			remaining_s, remaining_s == 1 ? "" : "s");
+		return false;
+	}
+
+	active_stance = stance_id;
+	stance_timer.Start(StanceActivationCooldownMs);
+	Message(Chat::Yellow, "You adopt the %s stance.", stance->display_name);
+	return true;
+}
+
+void Client::ClearStance()
+{
+	active_stance = StanceNone;
 }

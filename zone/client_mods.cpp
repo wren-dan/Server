@@ -196,6 +196,8 @@ int32 Client::CalcHPRegen()
 	// add AA regen - this is here because of the check below needing to negate it so we can bleed out in sync with the client
 	hp_regen_amount += aabonuses.HPRegen;
 
+	hp_regen_amount = ApplyStanceHPRegenBonus(hp_regen_amount);
+
 	// we're almost dead, our regeneration won't save us now but a heal could
 	if (GetHP() <= 0) {
 		if (hp_regen_amount <= 0 || GetHP() < -5) {

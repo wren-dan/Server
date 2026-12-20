@@ -1124,7 +1124,7 @@ protected:
 	bool ExecWeaponProc(const EQ::ItemInstance* weapon, uint16 spell_id, Mob *on);
 	virtual float GetProcChance(uint16 hand = EQ::invslot::slotPrimary);
 	uint16 GetWeaponSpeedbyHand(uint16 hand);
-	int CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType skill);
+	int CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType skill, int damageBonus = 0);
 	void CalculateNewFearpoint();
 	glm::vec3 UpdatePath(float ToX, float ToY, float ToZ, float Speed, bool &WaypointChange, bool &NodeReached, float to_size = 6.0f);
 	void PrintRoute();

@@ -192,6 +192,10 @@ bool Mob::AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse)
 		attacker->spellbonuses.HitChanceEffect[EQ::skills::HIGHEST_SKILL + 1] +
 		attacker->aabonuses.HitChanceEffect[EQ::skills::HIGHEST_SKILL + 1];
 
+	// Stance: attacker's stance hit chance bonus (e.g. Offensive/Ranged +25%).
+	if (attacker->IsClient())
+		toHitPct += attacker->CastToClient()->GetStanceHitChancePct();
+
 	// Avoidance chance percent modifier
 	// Disciplines: Evasive, Precision, Voiddance, Fortitude
 	avoidancePct = defender->spellbonuses.AvoidMeleeChanceEffect + defender->itembonuses.AvoidMeleeChanceEffect;
@@ -516,13 +520,15 @@ int Client::GetBaseDamage(Mob *defender, int slot)
 // NPC base damage is essentially DI * 10.  Special skills have their own base damage
 // All melee, archery and throwing damage should pass through here
 // For reference, NPC damage is: minHit = DB + DI*1; maxHit = DB + DI*20.  Clients do the same, but get a multiplier after it
-int Mob::CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType skill)
+int Mob::CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType skill, int damageBonus)
 {
+	const bool isRanged = skill == EQ::skills::SkillArchery || skill == EQ::skills::SkillThrowing;
+	const int stanceDamagePct = IsClient() ? CastToClient()->GetStanceOutgoingDamagePct(skill) : 0;
 	if (!defender || !baseDamage)
-		return 0;
+		return damageBonus + (isRanged ? 0 : damageBonus * stanceDamagePct / 100);
 
 	// ranged physical damage does half that of melee
-	if ((skill == EQ::skills::SkillArchery || skill == EQ::skills::SkillThrowing) && baseDamage > 1)
+	if (isRanged && baseDamage > 1)
 		baseDamage /= 2;
 
 	int offense = GetOffense(skill);
@@ -545,6 +551,9 @@ int Mob::CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType sk
 	//											Aggressive (+50)
 	baseDamage += baseDamage * defender->GetSpellBonuses().MeleeMitigationEffect / 100;
 
+	if (isRanged)
+		baseDamage += baseDamage * stanceDamagePct / 100;
+
 	if (defender->IsClient() && IsPet() && GetOwner()->IsClient()) {
 		// pets do reduced damage to clients in pvp
 		baseDamage /= 2;
@@ -557,6 +566,11 @@ int Mob::CalcMeleeDamage(Mob* defender, int baseDamage, EQ::skills::SkillType sk
 
 	if (IsClient())
 		CastToClient()->RollDamageMultiplier(offense, damage, skill);
+
+	// Scale the melee hit after the flat weapon bonus is included.
+	damage += damageBonus;
+	if (!isRanged)
+		damage += damage * stanceDamagePct / 100;
 
 	return damage;
 }
@@ -986,7 +1000,7 @@ bool Client::Attack(Mob* other, int hand, int damagePct)
 			if(TryFinishingBlow(other, skillinuse, damageBonus))
 				return (true);
 
-			damage = damageBonus + CalcMeleeDamage(other, baseDamage, skillinuse);
+			damage = CalcMeleeDamage(other, baseDamage, skillinuse, damageBonus);
 
 			if (damagePct <= 0)
 				damagePct = 100;
@@ -1164,6 +1178,9 @@ void Client::Damage(Mob* other, int32 damage, uint16 spell_id, EQ::skills::Skill
 	}
 
 
+	// Stance: reduce incoming damage based on the active stance and damage type.
+	damage = ApplyStanceIncomingReduction(damage, spell_id, attack_skill);
+
 	if(!ClientFinishedLoading())
 		damage = DMG_INVUL;
 
@@ -1271,6 +1288,9 @@ bool Client::Death(Mob* killerMob, int32 damage, uint16 spell, EQ::skills::Skill
 		}
 		return false;
 	}
+
+	// Stance: drop the active stance on death.
+	ClearStance();
 
 	if(killerMob && killerMob->IsClient() && (spell != SPELL_UNKNOWN) && damage > 0) {
 		char val1[20]={0};
@@ -1675,7 +1695,7 @@ bool NPC::Attack(Mob* other, int hand, int damagePct)
 
 	if (damage > 0)
 	{
-		damage = damageBonus + CalcMeleeDamage(other, baseDamage, skillinuse);
+		damage = CalcMeleeDamage(other, baseDamage, skillinuse, damageBonus);
 
 		if (damagePct <= 0)
 			damagePct = 100;
@@ -3517,6 +3537,14 @@ void Mob::TryCriticalHit(Mob *defender, uint16 skill, int32 &damage, int32 minBa
 {
 	if (damage < 1)
 		return;
+	const auto attackSkill = static_cast<EQ::skills::SkillType>(skill);
+	if (IsClient() && EQ::skills::IsMeleeWeaponSkill(attackSkill))
+	{
+		// The hit already includes the stance bonus. Scale the inputs used to split it for crits.
+		const int stanceDamagePct = CastToClient()->GetStanceOutgoingDamagePct(attackSkill);
+		minBase += minBase * stanceDamagePct / 100;
+		damageBonus += damageBonus * stanceDamagePct / 100;
+	}
 	if (damageBonus > damage)		// damage should include the bonus already, but calcs need the non-bonus portion
 		damageBonus = damage;
 
