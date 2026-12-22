@@ -1163,6 +1163,7 @@ void Client::OPRezzAnswer(const EQApplicationPacket *app)
 			buffs[0].isdisc = false;
 			buffs[0].remove_me = false;
 			buffs[0].first_tic = true;
+			buffs[0].invocation = 0;
 			buffs[0].bufftype = 2;
 			buffs[0].UpdateClient = false;
 		}

@@ -30,6 +30,7 @@ SET(zone_sources
 	hate_list.cpp
 	horse.cpp
 	inventory.cpp
+	invocations.cpp
 	loot.cpp
 	main.cpp
 	map.cpp
@@ -102,6 +103,7 @@ SET(zone_headers
 	guild_mgr.h
 	hate_list.h
 	horse.h
+	invocations.h
 	lua_bit.h
 	lua_client.h
 	lua_corpse.h
@@ -255,6 +257,7 @@ set(gm_command_sources
     gm_commands/helm.cpp
     gm_commands/interrogateinv.cpp
     gm_commands/interrupt.cpp
+    gm_commands/invocation.cpp
     gm_commands/ipban.cpp
     gm_commands/iteminfo.cpp
     gm_commands/keyring.cpp

@@ -158,6 +158,7 @@ int command_init(void)
 
 		command_add("interrogateinv", "use [help] argument for available options.", AccountStatus::GMLeadAdmin, command_interrogateinv) ||
 		command_add("interrupt", "[message id] [color] - Interrupt your casting. Arguments are optional.", AccountStatus::EQSupport, command_interrupt) ||
+		command_add("invocation", "<name> - Call upon an invocation (empower, arcanemastery, overchannel, recovery). 'off' dismisses it, 'list' shows available invocations.", AccountStatus::Player, command_invocation) ||
 		command_add("ipban", "[IP address] - Ban IP by character name.", AccountStatus::GMMgmt, command_ipban) ||
 		command_add("iteminfo", "Get information about the item on your cursor.", AccountStatus::Guide, command_iteminfo) ||
 

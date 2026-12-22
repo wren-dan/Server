@@ -102,6 +102,7 @@ struct Buffs_Struct {
 	bool	isdisc;
 	bool	remove_me;
 	bool	first_tic;
+	uint8	invocation; // Spell effect modifier captured when applied in this zone.
 	int32	bufftype;
 };
 

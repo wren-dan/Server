@@ -2145,8 +2145,10 @@ void ZoneDatabase::LoadBuffs(Client *client) {
 	Buffs_Struct *buffs = client->GetBuffs();
 	uint32 max_slots = client->GetMaxBuffSlots();
 
-	for(int index = 0; index < max_slots; ++index)
+	for (uint32 index = 0; index < max_slots; ++index) {
 		buffs[index].spellid = SPELL_UNKNOWN;
+		buffs[index].invocation = 0;
+	}
 
 	std::string query = StringFormat("SELECT spell_id, slot_id, caster_level, caster_name, ticsremaining, "
                                     "counters, melee_rune, magic_rune, persistent, "

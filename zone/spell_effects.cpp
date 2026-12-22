@@ -26,6 +26,7 @@
 #include "../common/spdat.h"
 #include "../common/misc_functions.h"
 
+#include "invocations.h"
 #include "quest_parser_collection.h"
 #include "string_ids.h"
 #include "worldserver.h"
@@ -200,6 +201,8 @@ bool Mob::SpellEffect(Mob* caster, uint16 spell_id, int buffslot, int caster_lev
 				//do any AAs apply to these spells?
 				if(dmg < 0) {
 					dmg = (int32)(dmg * partial / 100);		// this can also partial hit
+					if (caster && caster->IsClient() && IsLifetapSpell(spell_id) && !IsBuffSpell(spell_id))
+						dmg += dmg * caster->CastToClient()->GetInvocationDamagePct() / 100;
 					Damage(caster, -dmg, spell_id, spell.skill, false, buffslot, false);
 				} else {
 					HealDamage(dmg, caster);
@@ -2531,6 +2534,7 @@ void Mob::ApplyPeriodicHPEffects()
 				{
 					Mob *buff_caster = entity_list.GetMob(buffs[buff_slot].casterid);
 					int effect_value = CalcSpellEffectValue(spell.id, effect_slot, buffs[buff_slot].casterlevel, buffs[buff_slot].ticsremaining, buffs[buff_slot].instrumentmod);
+					effect_value += effect_value * InvocationHealingPct(buffs[buff_slot].invocation) / 100;
 					if (buff_caster)
 						effect_value = buff_caster->GetActSpellHealing(spell.id, effect_value, nullptr, true);
 
@@ -2571,9 +2575,10 @@ void Mob::ApplyPeriodicHPEffects()
 					int effect_value = CalcSpellEffectValue(spell.id, effect_slot, buffs[buff_slot].casterlevel, buffs[buff_slot].ticsremaining, buffs[buff_slot].instrumentmod);
 					if (is_tap_recourse) effect_value = -effect_value;
 					int hate_amount = effect_value;
+						const bool is_dot = effect_value < 0 && IsDetrimentalSpell(spell_id);
 
 					//Handle client cast DOTs here.
-					if (buff_caster && buff_caster->IsClient() && IsDetrimentalSpell(spell_id) && effect_value < 0)
+						if (is_dot && buff_caster && buff_caster->IsClient())
 					{
 						effect_value = buff_caster->CastToClient()->GetActDoTDamage(spell_id, effect_value, this);
 
@@ -2582,6 +2587,9 @@ void Mob::ApplyPeriodicHPEffects()
 							)
 							AddToHateList(buff_caster, -hate_amount);
 					}
+
+						if (is_dot)
+						effect_value += effect_value * InvocationDamagePct(buffs[buff_slot].invocation) / 100;
 
 					if (effect_value < 0)
 					{
@@ -3613,6 +3621,7 @@ void Mob::BuffFadeBySlot(int slot, bool iRecalcBonuses, bool message, bool updat
 	uint16 spellid = buffs[slot].spellid;
 
 	buffs[slot].spellid = SPELL_UNKNOWN;
+	buffs[slot].invocation = InvocationNone;
 
 	if (was_mezzed && !IsMezzed())
 	{

@@ -119,6 +119,11 @@ int32 Client::GetActSpellDamage(uint16 spell_id, int32 dmg, Mob* target)
 	if (spells[spell_id].targettype == ST_Self)
 		return dmg;
 
+	// Invocation: Empower increases direct spell damage (dmg is negative).
+	const int32 invocation_damage_pct = GetInvocationDamagePct();
+	if (invocation_damage_pct > 0)
+		dmg += dmg * invocation_damage_pct / 100;
+
 	if (spell_id == SPELL_IMP_HARM_TOUCH)	// Improved Harm Touch AA skill
 		dmg -= GetAA(aaUnholyTouch) * 450;	// Unholy Touch AA
 
@@ -186,12 +191,11 @@ int32 Client::GetActDoTDamage(uint16 spell_id, int32 value, Mob* target) {
 		value += int(value_BaseEffect*GetFocusEffect(focusImprovedDamage, spell_id, item_name, true)/100)*ratio/100;
 		if (tmp_val != value)
 			LogFocus("focusImprovedDamage improved DOT damage from [{}] to [{}]", tmp_val, value);
-
-		return value;
 	}
-
-	value = value_BaseEffect;
-	value += value_BaseEffect*GetFocusEffect(focusImprovedDamage, spell_id, item_name, true)/100;
+	else {
+		value = value_BaseEffect;
+		value += value_BaseEffect*GetFocusEffect(focusImprovedDamage, spell_id, item_name, true)/100;
+	}
 
 	return value;
 }
@@ -247,13 +251,18 @@ int32 Client::GetActSpellHealing(uint16 spell_id, int32 value, Mob* target, bool
 	if (target == nullptr)
 		target = this;
 
-	int32 value_BaseEffect = value;
 	int16 chance = 0;
 	int8 modifier = 1;
 	bool Critical = false;
 
 	if (!hot)
 	{
+		// An instant lifetap already derives its healing from the boosted damage.
+		const int32 invocation_healing_pct = GetInvocationHealingPct();
+		if (invocation_healing_pct > 0 && !(IsLifetapSpell(spell_id) && !IsBuffSpell(spell_id)))
+			value += value * invocation_healing_pct / 100;
+
+		const int32 value_BaseEffect = value;
 		std::string item_name;
 		value += int(value_BaseEffect*GetFocusEffect(focusImprovedHeal, spell_id, item_name) / 100);
 		if (value_BaseEffect != value)

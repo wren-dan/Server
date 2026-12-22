@@ -388,7 +388,8 @@ void Client::ActivateAA(aaID aaid)
 			// Bards can cast instant cast AAs while they are casting another song - this really only applies to one ability - Boastful Bellow
 			if (spells[spell_id].cast_time == 0 && GetClass() == Class::Bard && IsBardSong(casting_spell_id))
 			{
-				cast_success = SpellFinished(spell_id, entity_list.GetMob(target_id), EQ::spells::CastingSlot::Item, -1, -1, spells[spell_id].ResistDiff, false);
+				const int16 resist_adjust = ApplyInvocationResistAdjust(spell_id, spells[spell_id].ResistDiff);
+				cast_success = SpellFinished(spell_id, entity_list.GetMob(target_id), EQ::spells::CastingSlot::Item, 0, -1, resist_adjust);
 			}
 			else
 			{

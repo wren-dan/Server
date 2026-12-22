@@ -1303,6 +1303,8 @@ bool Client::Death(Mob* killerMob, int32 damage, uint16 spell, EQ::skills::Skill
 
 	// Stance: drop the active stance on death.
 	ClearStance();
+	// Invocation: drop the active invocation on death.
+	ClearInvocation();
 
 	if(killerMob && killerMob->IsClient() && (spell != SPELL_UNKNOWN) && damage > 0) {
 		char val1[20]={0};

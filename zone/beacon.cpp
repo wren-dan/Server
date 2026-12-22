@@ -164,6 +164,7 @@ bool Beacon::Process()
 				return false;
 			}
 			if (caster == target && IsBolt()) {
+				Client::SpellInvocationScope invocation(caster->IsClient() ? caster->CastToClient() : nullptr, spell_invocation);
 				caster->SpellOnTarget(spell_id, caster, false, true, resist_adjust, true);
 				Depop();
 				return true;
@@ -341,8 +342,10 @@ bool Beacon::Process()
 								}
 
 							}
-							if (!fail_cast)
+							if (!fail_cast) {
+								Client::SpellInvocationScope invocation(caster->IsClient() ? caster->CastToClient() : nullptr, spell_invocation);
 								caster->SpellOnTarget(spell_id, target, false, true, resist_adjust, true);
+							}
 						}
 					}
 					if (IsProjectile() && caster->IsAttackAllowed(target))
@@ -424,6 +427,7 @@ bool Beacon::Process()
 		else if (caster && spell_iterations--) {
 			// AE Spells
 			bool affect_caster = spells[spell_id].targettype == ST_Group || (!caster->IsNPC() && !caster->IsAIControlled());	// most NPC AE spells do not affect the NPC caster
+			Client::SpellInvocationScope invocation(caster->IsClient() ? caster->CastToClient() : nullptr, spell_invocation);
 			entity_list.AESpell(caster, this, spell_id, affect_caster, resist_adjust, nullptr, initial_cast);
 			initial_cast = false;
 		}
@@ -453,6 +457,7 @@ void Beacon::AELocationSpell(Mob *caster, uint16 cast_spell_id, int16 resist_adj
 
 	caster_id = caster->GetID();
 	spell_id = cast_spell_id;
+	spell_invocation = caster->IsClient() ? caster->CastToClient()->GetSpellEffectInvocation() : 0;
 	beaconType = beaconTypeBeacon;
 	this->resist_adjust = resist_adjust;
 	spell_iterations = spells[spell_id].AEDuration / 2500;
@@ -463,7 +468,7 @@ void Beacon::AELocationSpell(Mob *caster, uint16 cast_spell_id, int16 resist_adj
 	spell_timer.Trigger();
 }
 
-void Beacon::BoltSpell(Mob *caster, Mob *target, int16 cast_spell_id)
+void Beacon::BoltSpell(Mob *caster, Mob *target, uint16 cast_spell_id, int16 resist_adjust)
 {
 	if (!IsValidSpell(cast_spell_id) || !caster || !target)
 		return;
@@ -471,6 +476,8 @@ void Beacon::BoltSpell(Mob *caster, Mob *target, int16 cast_spell_id)
 	caster_id = caster->GetID();
 	target_id = target->GetID();
 	spell_id = cast_spell_id;
+	spell_invocation = caster->IsClient() ? caster->CastToClient()->GetSpellEffectInvocation() : 0;
+	this->resist_adjust = resist_adjust;
 	spell_iterations = 0;
 	timer_interval = 200;
 	spell_timer.Start(200, true);

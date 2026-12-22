@@ -54,7 +54,7 @@ public:
 	bool	Process();
 	virtual void	Depop(bool not_used = true)	{ remove_me = true; }
 	void AELocationSpell(Mob *caster, uint16 cast_spell_id, int16 resist_adjust);
-	void BoltSpell(Mob *caster, Mob *target, int16 cast_spell_id);
+	void BoltSpell(Mob *caster, Mob *target, uint16 cast_spell_id, int16 resist_adjust);
 	void Projectile(Mob *attacker, Mob *target, EQ::skills::SkillType skill, int32 wep_dmg, int32 hate, uint32 reusetimer = 0, float pitch_angle = 128.0f);
 	bool IsBolt() { return (beaconType == beaconTypeBolt); }
 	bool IsBeacon() { return (beaconType == beaconTypeBeacon); }
@@ -69,6 +69,7 @@ protected:
 	bool remove_me;
 
 	uint16 spell_id;
+	uint8 spell_invocation = 0;
 	int16 resist_adjust;
 	int spell_iterations;
 	Timer spell_timer;

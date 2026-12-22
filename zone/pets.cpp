@@ -713,6 +713,7 @@ void NPC::SetPetState(SpellBuff_Struct *pet_buffs, uint32 *items) {
 			buffs[i].casterid			= pet_buffs[i].player_id;
 			buffs[i].counters			= pet_buffs[i].counters;
 			buffs[i].instrumentmod		= pet_buffs[i].bard_modifier;
+			buffs[i].invocation			= 0;
 		}
 		else {
 			buffs[i].spellid = SPELL_UNKNOWN;

@@ -49,6 +49,7 @@
 #include "command.h"
 #include "string_ids.h"
 #include "stances.h"
+#include "invocations.h"
 #include "water_map.h"
 
 #include "guild_mgr.h"
@@ -296,6 +297,7 @@ Client::Client(std::unique_ptr<RDPStream> stream) : Mob(
 	active_disc = 0;
 	active_disc_spell = 0;
 	active_stance = 0;
+	active_invocation = 0;
 	trapid = 0;
 	last_combine = 0;
 	combine_interval[0] = 9999;
@@ -7380,4 +7382,105 @@ bool Client::ActivateStance(uint8 stance_id)
 void Client::ClearStance()
 {
 	active_stance = StanceNone;
+}
+
+// ---------------------------------------------------------------------------
+// Invocations (#invocation): spell-power modes, one active at a time.
+// Independent of stances; activation shares the same 6 second cooldown model.
+// ---------------------------------------------------------------------------
+
+static const uint32 InvocationActivationCooldownMs = 6000;
+
+const InvocationDefinition *Client::GetActiveInvocationDefinition() const
+{
+	if (active_invocation == InvocationNone)
+		return nullptr;
+	return GetInvocationDefinition(active_invocation);
+}
+
+int32 Client::GetInvocationDamagePct() const
+{
+	return InvocationDamagePct(GetSpellEffectInvocation());
+}
+
+int32 Client::GetInvocationHealingPct() const
+{
+	return InvocationHealingPct(GetSpellEffectInvocation());
+}
+
+int32 Client::GetInvocationManaCostPct(EQ::spells::CastingSlot slot) const
+{
+	if (slot < EQ::spells::CastingSlot::Gem1 || slot >= EQ::spells::CastingSlot::MaxGems)
+		return 0;
+
+	return InvocationManaCostPct(active_invocation);
+}
+
+int32 Client::GetInvocationCastTimeReductionPct() const
+{
+	return InvocationCastTimeReductionPct(active_invocation);
+}
+
+int32 Client::GetInvocationResistAdjust() const
+{
+	return InvocationResistAdjust(active_invocation);
+}
+
+int32 Client::GetInvocationManaRegenPct() const
+{
+	return InvocationManaRegenPct(active_invocation);
+}
+
+bool Client::ActivateInvocation(uint8 invocation_id)
+{
+	const InvocationDefinition *invocation = GetInvocationDefinition(invocation_id);
+	if (!invocation)
+		return false;
+
+	if (!IsInvocationAllowedForClass(invocation, GetClass())) {
+		Message(Chat::Red, "Your class cannot use the %s invocation.", invocation->display_name);
+		return false;
+	}
+
+	if (active_invocation == invocation_id) {
+		Message(Chat::White, "You have already invoked %s.", invocation->display_name);
+		return false;
+	}
+
+	if (IsCasting()) {
+		Message(Chat::White, "You cannot change invocations while casting.");
+		return false;
+	}
+
+	// 6 second cooldown between invocation activations.
+	if (invocation_timer.Enabled() && invocation_timer.GetRemainingTime() > 0) {
+		const uint32 remaining_s = (invocation_timer.GetRemainingTime() + 999) / 1000;
+		Message(Chat::White, "You must wait %u second%s before invoking again.",
+			remaining_s, remaining_s == 1 ? "" : "s");
+		return false;
+	}
+
+	active_invocation = invocation_id;
+	invocation_timer.Start(InvocationActivationCooldownMs);
+	Message(Chat::Yellow, "You call upon the power of %s.", invocation->display_name);
+	return true;
+}
+
+void Client::ClearInvocation()
+{
+	active_invocation = InvocationNone;
+}
+
+Client::SpellInvocationScope::SpellInvocationScope(Client *caster, uint8 invocation) : caster(caster)
+{
+	if (caster) {
+		previous_invocation = caster->spell_effect_invocation;
+		caster->spell_effect_invocation = invocation;
+	}
+}
+
+Client::SpellInvocationScope::~SpellInvocationScope()
+{
+	if (caster)
+		caster->spell_effect_invocation = previous_invocation;
 }

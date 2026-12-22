@@ -22,6 +22,7 @@ Copyright (C) 2001-2002 EQEMu Development Team (http://eqemu.org)
 
 #include "mob.h"
 #include "client.h"
+#include "invocations.h"
 
 #include <assert.h>
 
@@ -918,6 +919,8 @@ bool Mob::AssignBuffSlot(Mob *caster, uint16 spell_id, int &buffslot, int &caste
 	buffs[emptyslot].isdisc = isdisc;
 	buffs[emptyslot].remove_me = false;
 	buffs[emptyslot].first_tic = true;
+	buffs[emptyslot].invocation = caster && caster->IsClient()
+		? caster->CastToClient()->GetSpellEffectInvocation() : static_cast<uint8>(InvocationNone);
 
 	// we don't tell the client the bufftype except when loading buffs from the database - we have to stay in sync by computing the same bufftype here
 	buffs[emptyslot].bufftype = 2;

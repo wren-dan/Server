@@ -88,6 +88,7 @@ Copyright (C) 2001-2002 EQEMu Development Team (http://eqemu.org)
 #include "worldserver.h"
 
 #include <assert.h>
+#include <limits>
 #include <math.h>
 #include "queryserv.h"
 
@@ -108,6 +109,31 @@ extern FastMath      g_Math;
 extern QueryServ     *QServ;
 
 using EQ::spells::CastingSlot;
+
+int32 Client::ApplyManaFocus(uint16 spell_id, int32 mana_cost)
+{
+	std::string item_name;
+	const int16 focus = GetFocusEffect(focusManaCost, spell_id, item_name);
+	if (focus == 0)
+		return mana_cost;
+
+	int32 saved_mana = mana_cost * (focus / 100.0f);
+	if (saved_mana == 0)
+		saved_mana = 1;
+	const int32 focused_cost = std::max(0, mana_cost - saved_mana);
+	LogFocus("focusManaCost saved [{}] mana of [{}]. new cost is [{}]", mana_cost - focused_cost, mana_cost, focused_cost);
+	return focused_cost;
+}
+
+int16 Client::ApplyInvocationResistAdjust(uint16 spell_id, int16 resist_adjust) const
+{
+	const int32 invocation_adjust = GetInvocationResistAdjust();
+	if (invocation_adjust == 0 || !IsDetrimentalSpell(spell_id))
+		return resist_adjust;
+
+	return static_cast<int16>(std::clamp<int32>(resist_adjust + invocation_adjust,
+		std::numeric_limits<int16>::min(), std::numeric_limits<int16>::max()));
+}
 
 // this is run constantly for every mob
 void Mob::SpellProcess()
@@ -452,6 +478,12 @@ bool Mob::DoCastSpell(uint16 spell_id, uint16 target_id, CastingSlot slot,
 			cast_time = (int32)((float)cast_time * percent_mod / 100.0);
 			cast_time = cast_time < orgcasttime / 2 ? orgcasttime / 2 : cast_time;
 		}
+
+		// Apply Arcane Mastery after both the focus and hybrid haste floors.
+		if (IsClient()) {
+			const int32 invocation_reduction = std::clamp(CastToClient()->GetInvocationCastTimeReductionPct(), 0, 100);
+			cast_time -= static_cast<int64>(cast_time) * invocation_reduction / 100;
+		}
 	}
 	else
 		orgcasttime = cast_time;
@@ -483,15 +515,23 @@ bool Mob::DoCastSpell(uint16 spell_id, uint16 target_id, CastingSlot slot,
 	if(IsClient() && CastToClient()->CheckAAEffect(aaEffectMassGroupBuff) && IsMGBCompatibleSpell(spell_id))
 		mana_cost *= 2;
 
-	// mana is checked for clients on the frontend. we need to recheck it for NPCs though
-	// fix: items dont need mana :-/
+	const int32 invocation_mana_pct = IsClient() ? CastToClient()->GetInvocationManaCostPct(slot) : 0;
+	if (invocation_mana_pct != 0 && mana_cost > 0) {
+		mana_cost += mana_cost * invocation_mana_pct / 100;
+		// Resolve focus once so the affordability check and final debit use the same cost.
+		mana_cost = CastToClient()->ApplyManaFocus(spell_id, mana_cost);
+	}
 
-	// we calculated this above, now enforce it
+	if (IsClient())
+		resist_adjust = CastToClient()->ApplyInvocationResistAdjust(spell_id, resist_adjust);
+
+	// Preserve the base-cost threshold for casts without a mana-cost invocation.
 	if(mana_cost > 0 && slot != CastingSlot::Item)
 	{
 		int my_curmana = GetMana();
 		int my_maxmana = GetMaxMana();
-		if(my_curmana < spell.mana)	// not enough mana - note that this checks the base mana cost of the spell not the reduced or magnified MGB cost
+		const int32 required_mana = invocation_mana_pct != 0 ? mana_cost : spell.mana;
+		if(my_curmana < required_mana)
 		{
 			//this is a special case for NPCs with no mana...
 			if(IsNPC() && my_curmana == my_maxmana)
@@ -1209,7 +1249,7 @@ static bool IsRoguePoison(uint16 spell_id)
 // just check timed spell specific things before passing off to SpellFinished
 // which figures out proper targets etc
 void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slot,
-							uint16 mana_used, uint32 inventory_slot, int16 resist_adjust)
+							int32 mana_used, uint32 inventory_slot, int16 resist_adjust)
 {
 	if (!IsValidSpell(spell_id))
 	{
@@ -1249,6 +1289,12 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 	{
 		LogSpellsDetail("Casting of [{}] canceled: already casting", spell_id);
 		InterruptSpell(StringID::ALREADY_CASTING, Chat::SpellFailure, spell_id);
+		return;
+	}
+
+	const bool mana_cost_final = IsClient() && CastToClient()->GetInvocationManaCostPct(slot) != 0;
+	if (mana_cost_final && GetMana() < mana_used) {
+		InterruptSpell(StringID::INSUFFICIENT_MANA, Chat::SpellFailure, spell_id);
 		return;
 	}
 
@@ -1434,7 +1480,8 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 	}
 
 	// we're done casting, now try to apply the spell
-	if (!SpellFinished(spell_id, spell_target, slot, mana_used, inventory_slot, resist_adjust))
+	if (!SpellFinished(spell_id, spell_target, slot, mana_used, inventory_slot, resist_adjust,
+		false, false, -1, mana_cost_final))
 	{
 		LogSpellsDetail("Casting of [{}] canceled: SpellFinished returned false.", spell_id);
 		if (interrupt_message > 0)
@@ -1984,8 +2031,9 @@ bool Mob::DetermineSpellTargets(uint16 spell_id, Mob *&spell_target, Mob *&ae_ce
 // only used from CastedSpellFinished, and procs
 // we can't interrupt in this, or anything called from this!
 // if you need to abort the casting, return false
-bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, uint16 mana_used,
-						uint32 inventory_slot, int16 resist_adjust, bool isproc, bool isrecourse, int recourse_level)
+bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, int32 mana_used,
+						uint32 inventory_slot, int16 resist_adjust, bool isproc, bool isrecourse, int recourse_level,
+						bool mana_cost_final)
 {
 	//EQApplicationPacket *outapp = nullptr;
 	Mob *ae_center = nullptr;
@@ -2202,8 +2250,11 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				Beacon *beacon = new Beacon(this, 10000);
 
 				entity_list.AddBeacon(beacon);
-				if (beacon)
-					beacon->BoltSpell(this, spell_target, spell_id);
+				if (beacon) {
+					const int16 bolt_resist_adjust = IsClient()
+						? CastToClient()->ApplyInvocationResistAdjust(spell_id, 0) : 0;
+					beacon->BoltSpell(this, spell_target, spell_id, bolt_resist_adjust);
+				}
 				if (IsNPC())
 					CastToNPC()->AI_Event_SpellCastFinished(true, static_cast<uint16>(slot));
 				ProjectileAnimation(spell_target ? spell_target : this, 0, false, 1.0f);
@@ -2314,23 +2365,10 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 	//	DoAnim(static_cast<Animation>(spells[spell_id].CastingAnim), 0, false, IsClient() ? FilterPCSpells : FilterNPCSpells);
 
 	// if this was a spell slot or an ability use up the mana for it
-	// CastSpell already reduced the cost for it if we're a client with focus
 	if(slot != CastingSlot::Item && (mana_used > 0 || isrecourse))
 	{
-		if (IsClient())
-		{
-			std::string item_name;
-			int16 focus_val = CastToClient()->GetFocusEffect(focusManaCost, spell_id, item_name);
-			if (focus_val != 0)
-			{
-				float PercentManaReduction = focus_val;
-				int16 saved_mana = mana_used * (PercentManaReduction / 100);
-				if (saved_mana == 0)
-					saved_mana = 1;
-				LogFocus("focusManaCost saved [{}] mana of [{}]. new cost is [{}]", saved_mana, mana_used, mana_used-saved_mana);
-				mana_used -= saved_mana;
-			}
-		}
+		if (IsClient() && !mana_cost_final)
+			mana_used = CastToClient()->ApplyManaFocus(spell_id, mana_used);
 
 		LogSpellsDetail("Spell [{}]: consuming [{}] mana", spell_id, mana_used);
 		SetMana(GetMana() - mana_used);
@@ -2416,7 +2454,11 @@ bool Mob::ApplyNextBardPulse(uint16 spell_id, Mob *spell_target, CastingSlot slo
 		return(false);
 	}
 
-	return SpellFinished(spell_id, spell_target, slot, spells[spell_id].mana, -1, spells[spell_id].ResistDiff);
+	int16 resist_adjust = spells[spell_id].ResistDiff;
+	if (IsClient())
+		resist_adjust = CastToClient()->ApplyInvocationResistAdjust(spell_id, resist_adjust);
+
+	return SpellFinished(spell_id, spell_target, slot, spells[spell_id].mana, -1, resist_adjust);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

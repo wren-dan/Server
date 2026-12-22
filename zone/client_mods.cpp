@@ -953,6 +953,13 @@ int32 Client::CalcManaRegen(bool meditate)
 		regen += 1;
 	}
 
+	// Invocation: Recovery increases the mana regeneration rate. Applied to
+	// the total so it stacks on top of meditate, AA, spell and item regen.
+	const int32 invocation_mana_regen_pct = GetInvocationManaRegenPct();
+	if (invocation_mana_regen_pct != 0 && regen > 0) {
+		regen += regen * invocation_mana_regen_pct / 100;
+	}
+
 	return regen;
 }
 

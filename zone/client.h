@@ -31,6 +31,9 @@ class ServerPacket;
 struct ItemData;
 struct rdplib_connection_perf_stats_t;
 struct StanceDefinition;
+struct InvocationDefinition;
+
+#include <optional>
 
 #include "../common/timer.h"
 #include "../common/ptimer.h"
@@ -1019,6 +1022,22 @@ public:
 	int32 ApplyStanceHPRegenBonus(int32 regen) const;
 	int32 GetStanceOutgoingDamagePct(EQ::skills::SkillType skill) const;
 
+	// Invocations (#invocation): spell-power modes, one active at a time.
+	// Independent of stances: a player may have one stance and one
+	// invocation active at the same time.
+	uint8 GetActiveInvocation() const { return active_invocation; }
+	uint8 GetSpellEffectInvocation() const { return spell_effect_invocation.value_or(active_invocation); }
+	const InvocationDefinition *GetActiveInvocationDefinition() const;
+	bool ActivateInvocation(uint8 invocation_id);
+	void ClearInvocation();
+	int32 GetInvocationDamagePct() const;
+	int32 GetInvocationHealingPct() const;
+	int32 GetInvocationManaCostPct(EQ::spells::CastingSlot slot) const;
+	int32 GetInvocationCastTimeReductionPct() const;
+	int32 GetInvocationResistAdjust() const;
+	int16 ApplyInvocationResistAdjust(uint16 spell_id, int16 resist_adjust) const;
+	int32 GetInvocationManaRegenPct() const;
+
 	void SendClientVersion();
 	void FixClientXP();
 	void SendToBoat(bool messageonly = false);
@@ -1132,6 +1151,21 @@ public:
 
 protected:
 	friend class Mob;
+	friend class Beacon;
+
+	class SpellInvocationScope {
+	public:
+		SpellInvocationScope(Client *caster, uint8 invocation);
+		~SpellInvocationScope();
+		SpellInvocationScope(const SpellInvocationScope &) = delete;
+		SpellInvocationScope &operator=(const SpellInvocationScope &) = delete;
+
+	private:
+		Client *caster;
+		std::optional<uint8> previous_invocation;
+	};
+
+	int32 ApplyManaFocus(uint16 spell_id, int32 mana_cost);
 	void CalcItemBonuses(StatBonuses* newbon);
 	void AddItemBonuses(const EQ::ItemInstance *inst, StatBonuses* newbon);
 	int CalcRecommendedLevelBonus(uint8 level, uint8 reclevel, int basestat);
@@ -1439,6 +1473,9 @@ private:
 	uint16 active_disc_spell;
 	uint8 active_stance;
 	Timer stance_timer;
+	uint8 active_invocation;
+	std::optional<uint8> spell_effect_invocation;
+	Timer invocation_timer;
 	bool rested; // Has been sitting for at least 60 seconds.
 	int32 food_hp;
 	int32 drink_hp;

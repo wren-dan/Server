@@ -101,6 +101,7 @@ void command_help(Client *c, const Seperator *sep);
 void command_hotfix(Client *c, const Seperator *sep);
 void command_interrogateinv(Client *c, const Seperator *sep);
 void command_interrupt(Client *c, const Seperator *sep);
+void command_invocation(Client *c, const Seperator *sep);
 void command_ipban(Client *c, const Seperator *sep);
 void command_iteminfo(Client *c, const Seperator *sep);
 void command_keyring(Client *c, const Seperator *sep);
