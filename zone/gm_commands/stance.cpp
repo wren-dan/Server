@@ -18,7 +18,7 @@
 #include "../client.h"
 #include "../stances.h"
 
-#include "../common/classes.h"
+#include "../../common/classes.h"
 
 #include <algorithm>
 #include <strings.h>
