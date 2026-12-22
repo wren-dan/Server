@@ -370,12 +370,12 @@ void Client::AddEXP(uint32 in_add_exp, uint8 conlevel, Mob* killed_mob, int16 av
 	add_exp = static_cast<uint32>(add_exp * hbm * class_mult);  // applies to level exp only
 
 	uint32 requiredxp = GetEXPForLevel(GetLevel() + 1) - GetEXPForLevel(GetLevel());
-	uint32 xp_cap = requiredxp / 8u;	// kill exp cap is 12.5%
+	uint32 xp_cap = requiredxp / 2u;	// kill exp cap is 50%
 
 	if (add_exp > xp_cap)
 	{
 		add_exp = xp_cap;
-		LogEQMacDetail("Exp capped to 12.5 percent of level exp");
+		LogEQMacDetail("Exp capped to 50 percent of level exp");
 	}
 
 	if (killed_mob->IsZomm())
