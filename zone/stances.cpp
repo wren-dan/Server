@@ -73,6 +73,16 @@ const StanceDefinition stance_definitions[] = {
 		0,             // hp regen
 		0, 150         // outgoing melee / range
 	},
+	{
+		StanceEvasive, "evasive", "Evasive",
+		"75% chance to evade all incoming attacks.",
+		{ Class::Bard, Class::Beastlord, Class::Monk, Class::Ranger, Class::Rogue },
+		5,
+		0, 0, 0, 0,    // incoming: all, melee, spell, physical
+		0, 0,          // hit chance / hp regen
+		0, 0,          // outgoing melee / range
+		75             // incoming evade chance
+	},
 };
 
 const int stance_definition_count = static_cast<int>(sizeof(stance_definitions) / sizeof(stance_definitions[0]));
@@ -114,6 +124,9 @@ bool IsStanceAllowedForClass(const StanceDefinition *stance, uint8 class_id)
 {
 	if (!stance)
 		return false;
+	// An empty class list means the stance is available to every class.
+	if (stance->allowed_class_count == 0)
+		return true;
 	for (uint8 i = 0; i < stance->allowed_class_count; ++i) {
 		if (stance->allowed_classes[i] == class_id)
 			return true;
@@ -187,4 +200,10 @@ int32 StanceReduceIncomingDamage(int32 damage, uint8 stance_id, uint16 spell_id,
 		return 0;
 
 	return damage - static_cast<int32>(static_cast<int64>(damage) * reduction_pct / 100);
+}
+
+int32 StanceEvadeChancePct(uint8 stance_id)
+{
+	const StanceDefinition *stance = GetStanceDefinition(stance_id);
+	return stance ? stance->incoming_evade_chance_pct : 0;
 }

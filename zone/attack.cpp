@@ -248,6 +248,18 @@ bool Mob::AvoidDamage(Mob* attacker, int32 &damage, bool isRangedAttack)
 
 	bool InFront = attacker->InFrontMob(this, attacker->GetX(), attacker->GetY());
 
+	// Stance: Evasive gives a chance to completely evade incoming attacks.
+	// An evaded attack is treated as a dodge and deals no damage.
+	if (IsClient())
+	{
+		const int32 evade_chance = CastToClient()->GetStanceEvadeChancePct();
+		if (evade_chance > 0 && zone->random.Roll(evade_chance))
+		{
+			damage = DMG_DODGE;
+			return true;
+		}
+	}
+
 	// block
 	if (GetSkill(EQ::skills::SkillBlock) && InFront)
 	{

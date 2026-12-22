@@ -26,6 +26,8 @@
 
 static std::string StanceAllowedClasses(const StanceDefinition *stance)
 {
+	if (stance->allowed_class_count == 0)
+		return "All classes";
 	std::string out;
 	for (uint8 i = 0; i < stance->allowed_class_count; ++i) {
 		if (i > 0)

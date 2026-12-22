@@ -7325,6 +7325,11 @@ int32 Client::GetStanceHitChancePct() const
 	return StanceHitChancePct(active_stance);
 }
 
+int32 Client::GetStanceEvadeChancePct() const
+{
+	return StanceEvadeChancePct(active_stance);
+}
+
 int32 Client::ApplyStanceHPRegenBonus(int32 regen) const
 {
 	if (regen <= 0)

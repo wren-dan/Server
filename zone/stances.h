@@ -30,6 +30,7 @@ enum StanceId : uint8 {
 	StanceDefensive  = 3,
 	StanceMageHunter = 4,
 	StanceRanged     = 5,
+	StanceEvasive    = 6,
 };
 
 // Data-driven definition of a stance. All modifiers are expressed as
@@ -56,6 +57,11 @@ struct StanceDefinition {
 	int32 hp_regen_pct;                 // bonus to health regeneration
 	int32 outgoing_melee_damage_pct;    // bonus to outgoing melee damage
 	int32 outgoing_range_damage_pct;    // bonus to outgoing ranged (archery/throwing) damage
+
+	// Chance (percent) to completely evade an incoming attack. An evaded
+	// attack deals no damage and is treated as a dodge. Only physical
+	// attacks (melee/ranged/special) can be evaded; 0 = never evades.
+	int32 incoming_evade_chance_pct;
 };
 
 extern const StanceDefinition stance_definitions[];
@@ -66,6 +72,8 @@ extern const int stance_definition_count;
 // all resolve to the same stance. Returns nullptr when unknown.
 const StanceDefinition *GetStanceDefinition(uint8 id);
 const StanceDefinition *GetStanceDefinitionByName(const std::string &name);
+// Returns true when class_id may use the stance. An empty class list
+// (allowed_class_count == 0) means the stance is available to every class.
 bool IsStanceAllowedForClass(const StanceDefinition *stance, uint8 class_id);
 
 // Pure stance effect helpers. These take a stance id (StanceNone == no effect)
@@ -76,5 +84,6 @@ int32 StanceHPRegenPct(uint8 stance_id);
 int32 StanceOutgoingDamagePct(uint8 stance_id, EQ::skills::SkillType skill);
 int32 StanceIncomingReductionPct(uint8 stance_id, uint16 spell_id, EQ::skills::SkillType attack_skill);
 int32 StanceReduceIncomingDamage(int32 damage, uint8 stance_id, uint16 spell_id, EQ::skills::SkillType attack_skill);
+int32 StanceEvadeChancePct(uint8 stance_id);
 
 #endif

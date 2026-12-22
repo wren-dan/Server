@@ -1015,6 +1015,7 @@ public:
 	void ClearStance();
 	int32 ApplyStanceIncomingReduction(int32 damage, uint16 spell_id, EQ::skills::SkillType attack_skill) const;
 	int32 GetStanceHitChancePct() const;
+	int32 GetStanceEvadeChancePct() const;
 	int32 ApplyStanceHPRegenBonus(int32 regen) const;
 	int32 GetStanceOutgoingDamagePct(EQ::skills::SkillType skill) const;
 
