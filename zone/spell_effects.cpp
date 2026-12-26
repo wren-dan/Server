@@ -31,6 +31,7 @@
 #include "string_ids.h"
 #include "worldserver.h"
 
+#include <algorithm>
 #include <math.h>
 
 #ifndef WIN32
@@ -2552,12 +2553,26 @@ void Mob::ApplyPeriodicHPEffects()
 
 	// the client adds up all the SE_CurrentHP 0 effects (DoT and regen) plus worn regen and then applies the pvp/self mitigation to the sum.
 	{
+		// per-DoT record used for optional LoY-era damage messages (Spells:ShowDotDmgMessages)
+		struct DotRecord {
+			Mob *caster;
+			int spell_id;
+			int damage;
+		};
+		std::vector<DotRecord> dot_records;
+		const bool show_dot_damage_messages = RuleB(Spells, ShowDotDmgMessages);
+
 		const Client *client = IsClient() ? CastToClient() : nullptr;
 		int periodic_regen = itembonuses.HPRegen;
 		int periodic_damage = 0;
 		bool firstDoTFound = false;
 		Mob *firstDoTCaster = nullptr;
 		int effect_multiplier_pct = 0;
+		const auto mitigate_damage = [&effect_multiplier_pct](int damage) {
+			if (!effect_multiplier_pct || damage <= 0)
+				return damage;
+			return std::max(1, static_cast<int>(static_cast<int64>(damage) * effect_multiplier_pct / 100));
+		};
 
 		for (int buff_slot = 0; buff_slot < GetMaxTotalSlots(); buff_slot++)
 		{
@@ -2651,9 +2666,17 @@ void Mob::ApplyPeriodicHPEffects()
 					if (effect_value < 0)
 					{
 						const int damage = -effect_value;
-						periodic_damage += client
-							? client->ApplyStanceIncomingReduction(damage, spell_id, EQ::skills::SkillEagleStrike)
-							: damage;
+						const int reduced_damage = client
+								? client->ApplyStanceIncomingReduction(damage, spell_id, EQ::skills::SkillEagleStrike)
+								: damage;
+						periodic_damage += reduced_damage;
+						if (show_dot_damage_messages && reduced_damage > 0 && buff_caster && buff_caster->IsClient())
+						{
+							// Round the running total so each DoT contributes its share of the mitigation.
+							const int reported_damage = mitigate_damage(periodic_damage) - mitigate_damage(periodic_damage - reduced_damage);
+							if (reported_damage > 0)
+								dot_records.push_back({buff_caster, spell_id, reported_damage});
+						}
 					}
 					else
 					{
@@ -2672,12 +2695,7 @@ void Mob::ApplyPeriodicHPEffects()
 		{
 			if (hp_mod < 0) // losing hitpoints from DoTs that exceed positive effects
 			{
-				if (effect_multiplier_pct)
-				{
-					hp_mod = effect_multiplier_pct * hp_mod / 100;
-					if (hp_mod > -1)
-						hp_mod = -1; // doesn't become 0 even with the PvP and self harm mitigation
-				}
+				hp_mod = -mitigate_damage(-hp_mod);
 
 				// fade mez on DoT damage
 				int mez_in_slot = GetBuffSlotFromType(SE_Mez);
@@ -2725,6 +2743,12 @@ void Mob::ApplyPeriodicHPEffects()
 						CheckFlee();
 						CheckEnrage();
 					}
+				}
+
+				// Report each DoT after mitigation, before regeneration offsets the tick's damage.
+				for (const DotRecord &dot : dot_records)
+				{
+					dot.caster->Message_StringID(Chat::SpellWornOff, StringID::YOUR_HIT_DOT, GetCleanName(), itoa(dot.damage), spells[dot.spell_id].name);
 				}
 
 				if (died)
