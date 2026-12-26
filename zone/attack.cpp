@@ -168,7 +168,7 @@ bool Mob::AttackAnimation(EQ::skills::SkillType &skillinuse, int Hand, const EQ:
 }
 
 // returns true on hit
-bool Mob::AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse)
+bool Mob::AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse, bool allow_hit_skillup)
 {
 	Mob *defender = this;
 
@@ -222,6 +222,10 @@ bool Mob::AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse)
 	if (zone->random.Real(0.0, 1.0) < hitChance)
 	{
 		LogAttackDetail("Hit;  Hit chance was [{}]", hitChance*100);
+		// Defense also gets a raise chance on landed hits, at the same difficulty/chance as misses,
+		// unless the caller opts out (e.g. the invulnerable-swing path in NPC::Attack).
+		if (allow_hit_skillup && IsClient() && attacker->IsNPC())
+			CastToClient()->CheckIncreaseSkill(EQ::skills::SkillDefense, attacker, zone->skill_difficulty[EQ::skills::SkillDefense].difficulty[GetClass()]);
 		return true;
 	}
 
@@ -1686,9 +1690,9 @@ bool NPC::Attack(Mob* other, int hand, int damagePct)
 		if (other->IsClient())
 		{
 			other->AvoidDamage(this, damage);				// Even if we are immune, we still want to check for ripsote, dodge, parry, and block skillups.
-			other->AvoidanceCheck(this, skillinuse);		// this is just for the Defense skill raise check.  Only misses should raise the skill
+			other->AvoidanceCheck(this, skillinuse, false); // this is just for the Defense skill raise check.  Only misses should raise the skill
 															// I'm assuming Sony still did avoidance checks on invuln swings, else DA might raise
-		}													// the Defense skill too much
+		}													// the Defense skill too much -- hit-raises are suppressed here for the same reason
 
 		damage = DMG_INVUL;
 	}

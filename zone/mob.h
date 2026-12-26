@@ -166,7 +166,7 @@ public:
 	int DoMonkSpecialAttack(Mob* other, uint8 skill_used, bool fromWus = false);
 	int DoSpecialAttackDamage(Mob *defender, EQ::skills::SkillType skill, int base, int minDamage = 0, int hate = 0, DoAnimation animation_type = DoAnimation::None);
 	virtual bool AvoidDamage(Mob* attacker, int32 &damage, bool isRangedAttack = false);
-	virtual bool AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse);
+	virtual bool AvoidanceCheck(Mob* attacker, EQ::skills::SkillType skillinuse, bool allow_hit_skillup = true);
 	virtual void TryCriticalHit(Mob *defender, uint16 skill, int32 &damage, int32 minBase = 0, int32 damageBonus = 0);
 	virtual bool TryFinishingBlow(Mob *defender, EQ::skills::SkillType skillinuse, uint32 dmgBonus = 0);
 	virtual void DoRiposte(Mob* defender);
