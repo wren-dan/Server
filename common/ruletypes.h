@@ -275,6 +275,7 @@ RULE_REAL ( Combat, ArcheryBaseDamageBonus, 1, "% Modifier to Base Archery Damag
 RULE_REAL ( Combat, ArcheryNPCMultiplier, 1.0, "this is multiplied by the regular dmg to get the archery dmg")
 RULE_BOOL ( Combat, AssistNoTargetSelf, true, "when assisting a target that does not have a target: true = target self, false = leave target as was before assist (false = live like)")
 RULE_INT ( Combat, MinHastedDelay, 400, "how fast we can get with haste.")
+RULE_BOOL ( Combat, PetUseWeaponDelay, true, "Let pets use their weapon's attack delay when it is lower than their innate delay, matching non-pet NPC behavior.")
 RULE_INT ( Combat, NPCFlurryChance, 20, "Chance for NPC to flurry.")
 RULE_BOOL (Combat,TauntOverLevel, 1, "Allows you to taunt NPC's over warriors level.")
 RULE_INT ( Combat, QuiverWRHasteDiv, 4, "Weight Reduction is divided by this to get haste contribution for quivers")

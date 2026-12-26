@@ -4172,11 +4172,8 @@ void NPC::SetAttackTimer(bool trigger)
 
 	for (int i = EQ::invslot::slotRange; i <= EQ::invslot::slotSecondary; i++)
 	{
-		int16 delay = attack_delay;
-
-		// NOTE: delay values under 401 are consdiered hundreds of milliseconds, so we multiply by 100 for those
-		if (delay < 401)
-			delay *= 100;
+		// Innate delays under 401 are in hundreds of milliseconds.
+		int delay = attack_delay < 401 ? attack_delay * 100 : attack_delay;
 
 		//pick a timer
 		if (i == EQ::invslot::slotPrimary)
@@ -4188,16 +4185,19 @@ void NPC::SetAttackTimer(bool trigger)
 		else	//invalid slot (hands will always hit this)
 			continue;
 
-		if (!IsPet())
+		// Non-pet NPCs always use their weapon's delay when it is faster than innate.
+		// Pets do the same when the PetUseWeaponDelay rule is enabled (default on),
+		// so a wielded weapon's delay actually affects how often they swing.
+		if (!IsPet() || RuleB(Combat, PetUseWeaponDelay))
 		{
 			//find our item
 			EQ::ItemInstance* ItemToUseInst = database.CreateItem(database.GetItem(equipment[i]));
 			if (ItemToUseInst)
 			{
-				uint8 weapon_delay = ItemToUseInst->GetItem()->Delay;
-				if (ItemToUseInst->IsWeapon() && weapon_delay < attack_delay)
+				const int weapon_delay_ms = ItemToUseInst->GetItem()->Delay * 100;
+				if (ItemToUseInst->IsWeapon() && weapon_delay_ms < delay)
 				{
-					delay = weapon_delay * 100;
+					delay = weapon_delay_ms;
 				}
 
 				safe_delete(ItemToUseInst);
@@ -4224,11 +4224,8 @@ void NPC::DisplayAttackTimer(Client* sender)
 
 	for (int i = EQ::invslot::slotRange; i <= EQ::invslot::slotSecondary; i++)
 	{
-		int16 delay = attack_delay;
-
-		// NOTE: delay values under 401 are consdiered hundreds of milliseconds, so we multiply by 100 for those
-		if (delay < 401)
-			delay *= 100;
+		// Innate delays under 401 are in hundreds of milliseconds.
+		int delay = attack_delay < 401 ? attack_delay * 100 : attack_delay;
 
 		//special offhand stuff
 		if (i == EQ::invslot::slotSecondary)
@@ -4239,16 +4236,19 @@ void NPC::DisplayAttackTimer(Client* sender)
 			}
 		}
 
-		if (!IsPet())
+		// Non-pet NPCs always use their weapon's delay when it is faster than innate.
+		// Pets do the same when the PetUseWeaponDelay rule is enabled (default on),
+		// so a wielded weapon's delay actually affects how often they swing.
+		if (!IsPet() || RuleB(Combat, PetUseWeaponDelay))
 		{
 			//find our item
 			EQ::ItemInstance* ItemToUseInst = database.CreateItem(database.GetItem(equipment[i]));
 			if (ItemToUseInst)
 			{
-				uint8 weapon_delay = ItemToUseInst->GetItem()->Delay;
-				if (ItemToUseInst->IsWeapon() && weapon_delay < attack_delay)
+				const int weapon_delay_ms = ItemToUseInst->GetItem()->Delay * 100;
+				if (ItemToUseInst->IsWeapon() && weapon_delay_ms < delay)
 				{
-					delay = weapon_delay * 100;
+					delay = weapon_delay_ms;
 				}
 
 				safe_delete(ItemToUseInst);
