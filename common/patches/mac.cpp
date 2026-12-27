@@ -6,6 +6,8 @@
 #include "../opcodemgr.h"
 #include "../crc32.h"
 
+#include <cstdio>
+
 #include "../eq_packet_structs.h"
 #include "../misc_functions.h"
 #include "../packet_functions.h"
@@ -19,7 +21,7 @@ namespace Mac {
 
 	static Strategy struct_strategy;
 
-	structs::Item_Struct* MacItem(const EQ::ItemInstance *inst, int16 slot_id_in, int type = 0);
+	structs::Item_Struct* MacItem(const EQ::ItemInstance *inst, int16 slot_id_in, int type = 0, int pkt_type = -1);
 
 	static inline int16 ServerToMacSlot(uint32 ServerSlot);
 	static inline int16 ServerToMacCorpseSlot(uint32 ServerCorpse);
@@ -398,7 +400,7 @@ namespace Mac {
 			if(old_item_pkt->PacketType == ItemPacketViewLink)
 				type = 2;
 
-			structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id, type);
+			structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id, type, old_item_pkt->PacketType);
 
 			if(mac_item == 0)
 			{
@@ -453,7 +455,7 @@ namespace Mac {
 	
 		if(item)
 		{
-			structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id);
+			structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id, 0, old_item_pkt->PacketType);
 
 			if(mac_item == 0)
 			{
@@ -625,7 +627,7 @@ namespace Mac {
 	
 			if(item)
 			{
-				structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id);
+				structs::Item_Struct* mac_item = MacItem((EQ::ItemInstance*)int_struct->inst,int_struct->slot_id, 0, old_item_pkt->PacketType);
 
 				if(mac_item == 0)
 				{
@@ -748,7 +750,7 @@ namespace Mac {
 		FINISH_ENCODE();
 	}
 
-	structs::Item_Struct* MacItem(const EQ::ItemInstance *inst, int16 slot_id_in, int type)
+	structs::Item_Struct* MacItem(const EQ::ItemInstance *inst, int16 slot_id_in, int type, int pkt_type)
 	{
 
 		if(!inst)
@@ -882,6 +884,27 @@ namespace Mac {
 			mac_pop_item->common.Classes = item->Classes;  
 			mac_pop_item->common.Races = item->Races;  
 			mac_pop_item->common.Stackable = item->Stackable_; 
+			}
+
+			// HEROIC_PHASE1 diagnostic (temporary): log outgoing item 5500 only,
+			// after the common fields are populated. Remove before any public
+			// deployment. Requires the EQMac log category to be enabled.
+			// mode = MacItem conversion mode; pkttype = the actual server-side item
+			// packet type supplied by the encoder (-1 when the caller has none).
+			if (item->ID == 5500) {
+				char bounded_name[65];
+				std::snprintf(bounded_name, sizeof(bounded_name), "%.64s", item->Name);
+				LogEQMac(
+					"Tierprobe outgoing item: slot={} mode={} pkttype={} id={} refnum={} name='{}' damage={} delay={}",
+					slot_id_in,
+					type,
+					pkt_type,
+					mac_pop_item->ID,
+					mac_pop_item->inv_refnum,
+					bounded_name,
+					mac_pop_item->common.Damage,
+					mac_pop_item->common.Delay
+				);
 			}
 
 			//FocusEffect and BardEffect is already handled above. Now figure out click, scroll, proc, and worn.

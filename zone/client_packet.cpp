@@ -5648,6 +5648,57 @@ void Client::Handle_OP_ItemLinkResponse(const EQApplicationPacket *app)
 
 	ItemViewRequest_Struct *ivrs = (ItemViewRequest_Struct *)app->pBuffer;
 
+	// HEROIC_PHASE1 diagnostic (temporary): record the name the client echoes
+	// back for item 5500 link requests from the test GM. Remove before any
+	// public deployment. Requires the EQMac log category. The response logic
+	// below is untouched; this field is never trusted to grant or upgrade anything.
+	if (ivrs->item_id == 5500 && this->Admin() >= AccountStatus::QuestMaster) {
+		// Capture up to the first NUL or sizeof(item_name) bytes; never assume
+		// the field is NUL terminated.
+		char bounded_name[65];
+		size_t name_len = 0;
+		while (name_len < sizeof(ivrs->item_name) && ivrs->item_name[name_len] != '\0') {
+			++name_len;
+		}
+		memcpy(bounded_name, ivrs->item_name, name_len);
+		bounded_name[name_len] = '\0';
+
+		// Escape control characters so the log stays single-line and readable.
+		std::string escaped_name;
+		escaped_name.reserve(name_len + 8);
+		for (size_t i = 0; i < name_len; ++i) {
+			const unsigned char ch = static_cast<unsigned char>(bounded_name[i]);
+			if (ch < 0x20 || ch == 0x7F) {
+				escaped_name += fmt::format("\\x{:02X}", ch);
+			} else {
+				escaped_name += static_cast<char>(ch);
+			}
+		}
+
+		// Record whether a known variant prefix survived the round trip.
+		static const char *known_names[] = {
+			"Heroic Short Sword of the Ykesha",
+			"Legendary Short Sword of the Ykesha",
+			"Short Sword of the Ykesha",
+		};
+		const char *prefix_result = "no known prefix";
+		for (const char *known : known_names) {
+			if (strncmp(bounded_name, known, strlen(known)) == 0) {
+				prefix_result = known;
+				break;
+			}
+		}
+
+		LogEQMac(
+			"Tierprobe item link request from GM [{}]: item_id={} item_name='{}' ({} bytes) prefix_survived={}",
+			GetName(),
+			ivrs->item_id,
+			escaped_name,
+			name_len,
+			prefix_result
+		);
+	}
+
 	if (ivrs->item_id > 0x8000) // saylink uses item ids > 0x8000 (32768)
 	{
 		std::string response = "";
