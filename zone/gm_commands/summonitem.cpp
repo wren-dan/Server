@@ -1,35 +1,38 @@
 #include "../client.h"
+#include "../tierprobe.h"
 
 #include <cstdio>
 #include <cstring>
 #include <memory>
 
 // ---------------------------------------------------------------------------
-// HEROIC_PHASE1 diagnostic (temporary): tierprobe for item 5500.
+// HEROIC_PHASE1.5 diagnostic (temporary): tierprobe for item 5500.
 //
 // Creates independently named/damaged instances of base item 5500 to test
 // whether an unmodified Mac client can display, move and equip three variants
 // of the same item ID. GM-only, fixed table, operates only on the invoking
-// GM. Only Name and Damage are changed; Delay is copied from the base
-// definition. Nothing is persisted to the database.
+// GM. Item creation now goes through the shared helper in ../tierprobe.h
+// (CreateTierprobeItem), which is also used by the tier-aware item link
+// inspection in client_packet.cpp. Only Name and Damage are changed; Delay is
+// copied from the base definition. Nothing is persisted to the database.
 // Remove this diagnostic before any public deployment.
 // ---------------------------------------------------------------------------
 namespace {
 
-	constexpr uint32 tierprobe_item_id = 5500;
 	constexpr const char *tierprobe_base_name = "Short Sword of the Ykesha";
 
-	struct TierprobeVariant {
+	// Maps the GM command's mode token to a tier. Names and damage live in the
+	// shared tierprobe_tier_table (see ../tierprobe.h), not repeated here.
+	struct TierprobeMode {
 		const char *mode;
-		const char *name;
-		uint8 damage;
+		ItemTier tier;
 	};
 
 	// Delay is intentionally not varied: the base definition (delay 24) is copied as-is.
-	const TierprobeVariant tierprobe_variants[] = {
-		{ "normal",    "Short Sword of the Ykesha",           8 },
-		{ "heroic",    "Heroic Short Sword of the Ykesha",    10 },
-		{ "legendary", "Legendary Short Sword of the Ykesha", 12 },
+	const TierprobeMode tierprobe_modes[] = {
+		{ "normal",    ItemTier::Normal },
+		{ "heroic",    ItemTier::Heroic },
+		{ "legendary", ItemTier::Legendary },
 	};
 
 	// Read-only slot report for the probe weapon. Top-level slots only.
@@ -113,7 +116,7 @@ namespace {
 		}
 	}
 
-	void tierprobe_create(Client *c, const TierprobeVariant *variant)
+	void tierprobe_create(Client *c, ItemTier tier)
 	{
 		// Operates only on the invoking GM: all state below belongs to c.
 
@@ -179,18 +182,13 @@ namespace {
 			return;
 		}
 
-		// Copy the base definition by value and change only Name and Damage.
-		EQ::ItemData variant_data = *base;
-		const int n = std::snprintf(variant_data.Name, sizeof(variant_data.Name), "%s", variant->name);
-		if (n < 0 || static_cast<size_t>(n) >= sizeof(variant_data.Name)) {
-			c->Message(Chat::Red, "Probe name does not fit.");
-			return;
-		}
-		variant_data.Damage = variant->damage;
-
-		std::unique_ptr<EQ::ItemInstance> inst(database.CreateItem(&variant_data, 1));
+		// Build the tiered instance with the shared helper. It copies the base
+		// definition by value, applies the tier name/damage and returns an
+		// independently owned instance; the database definition and shared
+		// memory are never modified.
+		std::unique_ptr<EQ::ItemInstance> inst(CreateTierprobeItem(base, tier));
 		if (!inst || !inst->GetItem()) {
-			c->Message(Chat::Red, "Probe creation failed.");
+			c->Message(Chat::Red, "tierprobe: probe item creation failed.");
 			return;
 		}
 
@@ -283,9 +281,9 @@ void command_summonitem(Client *c, const Seperator *sep)
 			return;
 		}
 
-		for (const auto &v : tierprobe_variants) {
-			if (strcmp(sep->arg[2], v.mode) == 0) {
-				tierprobe_create(c, &v);
+		for (const auto &m : tierprobe_modes) {
+			if (strcmp(sep->arg[2], m.mode) == 0) {
+				tierprobe_create(c, m.tier);
 				return;
 			}
 		}

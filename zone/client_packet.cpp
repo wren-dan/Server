@@ -65,6 +65,7 @@
 #include "water_map.h"
 #include "worldserver.h"
 #include "zone.h"
+#include "tierprobe.h"
 #include "../common/misc.h"
 #include "position.h"
 #include "mob_movement_manager.h"
@@ -5648,11 +5649,16 @@ void Client::Handle_OP_ItemLinkResponse(const EQApplicationPacket *app)
 
 	ItemViewRequest_Struct *ivrs = (ItemViewRequest_Struct *)app->pBuffer;
 
-	// HEROIC_PHASE1 diagnostic (temporary): record the name the client echoes
-	// back for item 5500 link requests from the test GM. Remove before any
-	// public deployment. Requires the EQMac log category. The response logic
-	// below is untouched; this field is never trusted to grant or upgrade anything.
-	if (ivrs->item_id == 5500 && this->Admin() >= AccountStatus::QuestMaster) {
+	// HEROIC_PHASE1.5 diagnostic (temporary): tier-aware item link inspection
+	// for item 5500 only. This works for ordinary players and GMs alike. When
+	// the client echoes back a recognized tiered name, a temporary item
+	// instance is built with the shared tierprobe helper and sent through the
+	// existing ItemPacketViewLink mechanism. The temporary instance is
+	// display-only: it is never placed in any inventory, and the client-supplied
+	// name is never trusted to grant or upgrade an actual inventory item. The
+	// base database definition and shared memory are never modified. Remove
+	// before any public deployment. Requires the EQMac log category.
+	if (ivrs->item_id == tierprobe_item_id) {
 		// Capture up to the first NUL or sizeof(item_name) bytes; never assume
 		// the field is NUL terminated.
 		char bounded_name[65];
@@ -5675,28 +5681,42 @@ void Client::Handle_OP_ItemLinkResponse(const EQApplicationPacket *app)
 			}
 		}
 
-		// Record whether a known variant prefix survived the round trip.
-		static const char *known_names[] = {
-			"Heroic Short Sword of the Ykesha",
-			"Legendary Short Sword of the Ykesha",
-			"Short Sword of the Ykesha",
-		};
-		const char *prefix_result = "no known prefix";
-		for (const char *known : known_names) {
-			if (strncmp(bounded_name, known, strlen(known)) == 0) {
-				prefix_result = known;
-				break;
-			}
-		}
+		// Compare the complete requested name against the expected names from
+		// the shared helper (exact, full-length match).
+		ItemTier resolved_tier = ItemTier::Normal;
+		const bool tier_matched = TierprobeResolveItemTier(bounded_name, name_len, resolved_tier);
 
 		LogEQMac(
-			"Tierprobe item link request from GM [{}]: item_id={} item_name='{}' ({} bytes) prefix_survived={}",
+			"Tierprobe item link request from [{}]: item_id={} item_name='{}' ({} bytes) resolved_tier={}",
 			GetName(),
 			ivrs->item_id,
 			escaped_name,
 			name_len,
-			prefix_result
+			tier_matched ? TierprobeItemName(resolved_tier) : "none"
 		);
+
+		if (tier_matched) {
+			const EQ::ItemData *base = database.GetItem(ivrs->item_id);
+			EQ::ItemInstance *tier_inst = CreateTierprobeItem(base, resolved_tier);
+			if (tier_inst && tier_inst->GetItem()) {
+				const EQ::ItemData *out_item = tier_inst->GetItem();
+				LogEQMac(
+					"Tierprobe outgoing link item: item_id={} name='{}' damage={} delay={}",
+					out_item->ID,
+					out_item->Name,
+					static_cast<unsigned>(out_item->Damage),
+					static_cast<unsigned>(out_item->Delay)
+				);
+				SendItemPacket(0, tier_inst, ItemPacketViewLink);
+				safe_delete(tier_inst);
+				return;
+			}
+			// Creation failed: clean up and fall through to the ordinary
+			// item-link path so behavior is never worse than before.
+			safe_delete(tier_inst);
+		}
+		// No tier match (unrecognized or empty name): fall through to the
+		// ordinary item-link path below, preserving existing behavior.
 	}
 
 	if (ivrs->item_id > 0x8000) // saylink uses item ids > 0x8000 (32768)
