@@ -6,23 +6,25 @@
 #include <memory>
 
 // ---------------------------------------------------------------------------
-// HEROIC_PHASE1.5 diagnostic (temporary): tierprobe for item 5500.
+// HEROIC_PHASE2A: tierprobe for item 5500.
 //
 // Creates independently named/damaged instances of base item 5500 to test
 // whether an unmodified Mac client can display, move and equip three variants
 // of the same item ID. GM-only, fixed table, operates only on the invoking
-// GM. Item creation now goes through the shared helper in ../tierprobe.h
-// (CreateTierprobeItem), which is also used by the tier-aware item link
-// inspection in client_packet.cpp. Only Name and Damage are changed; Delay is
-// copied from the base definition. Nothing is persisted to the database.
-// Remove this diagnostic before any public deployment.
+// GM. Item creation goes through the shared tierprobe helper in ../tierprobe.h
+// (CreateTierprobeItem), which delegates to the single authoritative
+// implementation (SharedDatabase::CreateTieredItem) also used by inventory
+// reconstruction and the tier-aware item link inspection in client_packet.cpp.
+// Only Name and Damage are changed; Delay is copied from the base definition.
+// The stored tier is persisted in character_inventory.item_tier (Phase 2A),
+// so tiered items survive zoning, relog, banking and server restarts.
 // ---------------------------------------------------------------------------
 namespace {
 
 	constexpr const char *tierprobe_base_name = "Short Sword of the Ykesha";
 
 	// Maps the GM command's mode token to a tier. Names and damage live in the
-	// shared tierprobe_tier_table (see ../tierprobe.h), not repeated here.
+	// common tier table (see common/item_tier.h), not repeated here.
 	struct TierprobeMode {
 		const char *mode;
 		ItemTier tier;
@@ -35,7 +37,121 @@ namespace {
 		{ "legendary", ItemTier::Legendary },
 	};
 
-	// Read-only slot report for the probe weapon. Top-level slots only.
+	// Display name for a stored numeric tier value. Unrecognized values are
+	// shown as "Unknown" (never silently normalized; the stored value is
+	// preserved by the load/save paths and reported as-is).
+	const char *tierprobe_tier_name(uint32 item_id, uint8 tier_value)
+	{
+		const auto tier = static_cast<EQ::ItemTier>(tier_value);
+		const char *name = EQ::ItemTierName(item_id, tier);
+		return name ? name : "Unknown";
+	}
+
+	// Report one matching instance found in a top-level slot, including the
+	// controlled base-damage computation for equipped weapons. The client is
+	// passed as a valid defender; GetBaseDamage dereferences it, so it must
+	// never be null. No damage is dealt.
+	void tierprobe_report_slot(Client *c, EQ::ItemInstance *inst, int16 slot, const char *label, int &matches)
+	{
+		const EQ::ItemData *item = inst->GetItem();
+		if (!item || item->ID != tierprobe_item_id) {
+			return;
+		}
+
+		++matches;
+		const uint8 tier_value = inst->GetItemTier();
+		c->Message(
+			Chat::White,
+			"tierprobe: slot %d (%s), ID %u, serial %d, stored tier %u (%s), name '%s', damage %u, delay %u.",
+			static_cast<int>(slot),
+			label,
+			item->ID,
+			inst->GetSerialNumber(),
+			static_cast<unsigned>(tier_value),
+			tierprobe_tier_name(item->ID, tier_value),
+			item->Name,
+			static_cast<unsigned>(item->Damage),
+			static_cast<unsigned>(item->Delay)
+		);
+
+		if (slot == EQ::invslot::slotPrimary || slot == EQ::invslot::slotSecondary) {
+			c->Message(
+				Chat::White,
+				"tierprobe: slot %d (%s) base damage (controlled computation): %d.",
+				static_cast<int>(slot),
+				label,
+				c->GetBaseDamage(c, slot)
+			);
+		}
+	}
+
+	// Report one matching item inside a bag container. Bag contents are stored
+	// in character_inventory under CalcSlotId(parent_slot, bag_idx) and are
+	// reconstructed with their tier like any other inventory item.
+	void tierprobe_report_bag_slot(Client *c, EQ::ItemInstance *inst, int16 parent_slot, const char *parent_label, uint8 bag_idx, int &matches)
+	{
+		const EQ::ItemData *item = inst->GetItem();
+		if (!item || item->ID != tierprobe_item_id) {
+			return;
+		}
+
+		++matches;
+		const uint8 tier_value = inst->GetItemTier();
+		c->Message(
+			Chat::White,
+			"tierprobe: slot %d (%s), bag slot %u, ID %u, serial %d, stored tier %u (%s), name '%s', damage %u, delay %u.",
+			static_cast<int>(parent_slot),
+			parent_label,
+			static_cast<unsigned>(bag_idx),
+			item->ID,
+			inst->GetSerialNumber(),
+			static_cast<unsigned>(tier_value),
+			tierprobe_tier_name(item->ID, tier_value),
+			item->Name,
+			static_cast<unsigned>(item->Damage),
+			static_cast<unsigned>(item->Delay)
+		);
+	}
+
+	// Scan the contents of one bag for matching items. Nested bags are scanned
+	// too; depth guards against pathological nesting.
+	void tierprobe_scan_bag(Client *c, EQ::ItemInstance *bag, int16 parent_slot, const char *parent_label, int &matches, int depth)
+	{
+		if (!bag || depth > 4) {
+			return;
+		}
+
+		for (uint8 idx = EQ::invbag::SLOT_BEGIN; idx <= EQ::invbag::SLOT_END; ++idx) {
+			EQ::ItemInstance *sub = bag->GetItem(idx);
+			if (!sub) {
+				continue;
+			}
+
+			tierprobe_report_bag_slot(c, sub, parent_slot, parent_label, idx, matches);
+
+			if (sub->IsClassBag()) {
+				tierprobe_scan_bag(c, sub, parent_slot, parent_label, matches, depth + 1);
+			}
+		}
+	}
+
+	// Scan one top-level slot (and its bag contents, if it holds a bag).
+	void tierprobe_scan_slot(Client *c, EQ::InventoryProfile &inv, int16 slot, const char *label, int &matches)
+	{
+		EQ::ItemInstance *inst = inv.GetItem(slot);
+		if (!inst) {
+			return;
+		}
+
+		tierprobe_report_slot(c, inst, slot, label, matches);
+
+		if (inst->IsClassBag() && EQ::InventoryProfile::SupportsContainers(slot)) {
+			tierprobe_scan_bag(c, inst, slot, label, matches, 0);
+		}
+	}
+
+	// Read-only slot report for the probe weapon. Covers top-level slots,
+	// equipped slots, bank slots, the cursor queue and bag contents.
 	void tierprobe_show(Client *c)
 	{
 		const EQ::ItemData *base = database.GetItem(tierprobe_item_id);
@@ -53,62 +169,48 @@ namespace {
 			static_cast<unsigned>(base->Delay)
 		);
 
-		struct SlotEntry {
-			int16 slot;
-			const char *label;
-		};
-
-		static const SlotEntry slots[] = {
-			{ EQ::invslot::slotCursor,    "cursor"    },
-			{ EQ::invslot::slotPrimary,   "primary"   },
-			{ EQ::invslot::slotSecondary, "secondary" },
-			{ EQ::invslot::slotGeneral1,  "general1"  },
-			{ EQ::invslot::slotGeneral2,  "general2"  },
-			{ EQ::invslot::slotGeneral3,  "general3"  },
-			{ EQ::invslot::slotGeneral4,  "general4"  },
-			{ EQ::invslot::slotGeneral5,  "general5"  },
-			{ EQ::invslot::slotGeneral6,  "general6"  },
-			{ EQ::invslot::slotGeneral7,  "general7"  },
-			{ EQ::invslot::slotGeneral8,  "general8"  },
-		};
-
+		EQ::InventoryProfile &inv = c->GetInv();
 		int matches = 0;
-		for (const auto &entry : slots) {
-			EQ::ItemInstance *inst = c->GetInv().GetItem(entry.slot);
+
+		// Cursor queue: the front of the queue is slotCursor; queued items
+		// follow (stored under CURSOR_QUEUE_BEGIN..CURSOR_QUEUE_END).
+		int cursor_index = 0;
+		for (auto it = inv.cursor_cbegin(); it != inv.cursor_cend(); ++it, ++cursor_index) {
+			EQ::ItemInstance *inst = *it;
 			if (!inst) {
 				continue;
 			}
 
-			const EQ::ItemData *item = inst->GetItem();
-			if (!item || item->ID != tierprobe_item_id) {
-				continue;
+			char label[32];
+			if (cursor_index == 0) {
+				std::snprintf(label, sizeof(label), "%s", "cursor");
+			} else {
+				std::snprintf(label, sizeof(label), "cursor+%d", cursor_index);
 			}
 
-			++matches;
-			c->Message(
-				Chat::White,
-				"tierprobe: slot %d (%s), ID %u, serial %d, name '%s', damage %u, delay %u.",
-				static_cast<int>(entry.slot),
-				entry.label,
-				item->ID,
-				inst->GetSerialNumber(),
-				item->Name,
-				static_cast<unsigned>(item->Damage),
-				static_cast<unsigned>(item->Delay)
-			);
+			tierprobe_report_slot(c, inst, cursor_index == 0 ? EQ::invslot::slotCursor : static_cast<int16>(EQ::invslot::CURSOR_QUEUE_BEGIN + cursor_index), label, matches);
 
-			// Controlled hand-damage computation for equipped weapons. The client
-			// itself is passed as a valid defender; GetBaseDamage dereferences it,
-			// so it must never be null. No damage is dealt.
-			if (entry.slot == EQ::invslot::slotPrimary || entry.slot == EQ::invslot::slotSecondary) {
-				c->Message(
-					Chat::White,
-					"tierprobe: slot %d (%s) base damage (controlled computation): %d.",
-					static_cast<int>(entry.slot),
-					entry.label,
-					c->GetBaseDamage(c, entry.slot)
-				);
+			if (cursor_index == 0 && inst->IsClassBag()) {
+				tierprobe_scan_bag(c, inst, EQ::invslot::slotCursor, "cursor", matches, 0);
 			}
+		}
+
+		// Equipped slots (including primary/secondary, which also report the
+		// controlled base-damage computation).
+		for (int16 slot = EQ::invslot::EQUIPMENT_BEGIN; slot <= EQ::invslot::EQUIPMENT_END; ++slot) {
+			tierprobe_scan_slot(c, inv, slot, EQ::invslot::GetInvSlotName(EQ::invtype::typePossessions, slot), matches);
+		}
+
+		// Personal inventory slots and their bag contents.
+		for (int16 slot = EQ::invslot::GENERAL_BEGIN; slot <= EQ::invslot::GENERAL_END; ++slot) {
+			tierprobe_scan_slot(c, inv, slot, EQ::invslot::GetInvSlotName(EQ::invtype::typePossessions, slot), matches);
+		}
+
+		// Bank slots and their bag contents.
+		for (int16 slot = EQ::invslot::BANK_BEGIN; slot <= EQ::invslot::BANK_END; ++slot) {
+			char label[32];
+			std::snprintf(label, sizeof(label), "bank+%d", static_cast<int>(slot - EQ::invslot::BANK_BEGIN));
+			tierprobe_scan_slot(c, inv, slot, label, matches);
 		}
 
 		if (!matches) {
@@ -224,6 +326,15 @@ namespace {
 		}
 		if (stored_item->Damage != inst->GetItem()->Damage) {
 			c->Message(Chat::Red, "tierprobe: readback damage mismatch (created %u, stored %u).", inst->GetItem()->Damage, stored_item->Damage);
+			mismatch = true;
+		}
+		if (stored->GetItemTier() != inst->GetItemTier()) {
+			c->Message(
+				Chat::Red,
+				"tierprobe: readback tier mismatch (created %u, stored %u).",
+				static_cast<unsigned>(inst->GetItemTier()),
+				static_cast<unsigned>(stored->GetItemTier())
+			);
 			mismatch = true;
 		}
 

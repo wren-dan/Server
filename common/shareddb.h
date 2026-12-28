@@ -71,7 +71,16 @@ public:
 	*/
 	EQ::ItemInstance* CreateItem(uint32 item_id, int8 charges=0);
 	EQ::ItemInstance* CreateItem(const EQ::ItemData* item, int8 charges=0);
-	EQ::ItemInstance* CreateBaseItem(const EQ::ItemData* item, int8 charges=0);
+	// tier is the stored item tier (EQ::ItemTier); defaults to Normal so all
+	// existing callers keep their exact behavior. See common/item_tier.h.
+	EQ::ItemInstance* CreateBaseItem(const EQ::ItemData* item, int8 charges=0, uint8 tier = static_cast<uint8>(EQ::ItemTier::Normal));
+	// Canonical tiered-item creation (HEROIC_PHASE2A): copies the live base
+	// definition by value, applies the tier Name/Damage overrides and stamps
+	// the tier onto the instance. The base definition and shared memory are
+	// never modified, so repeated reconstruction cannot accumulate bonuses.
+	// Normal returns exactly the legacy CreateBaseItem path. Returns nullptr
+	// on a null item, an unsupported tier or a creation failure.
+	EQ::ItemInstance* CreateTieredItem(const EQ::ItemData* item, EQ::ItemTier tier, int8 charges=1);
 
 		// Web Token Verification
 		bool VerifyToken(std::string token, int& status);

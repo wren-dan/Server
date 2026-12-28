@@ -191,12 +191,20 @@ bool SharedDatabase::UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance*
 		charges = 0x7FFF;
 
 	// Update/Insert item
+	// HEROIC_PHASE2A: item_tier persists the stored tier (EQ::ItemTier, see
+	// common/item_tier.h) so tiers survive zoning, relog, banking, inventory
+	// movement and server restarts. REPLACE INTO rewrites the whole row, so
+	// the tier must be listed here explicitly or every save would reset it to
+	// the column default. The instance carries the stored value verbatim,
+	// including unrecognized tier values, so a load never silently overwrites
+	// an unknown tier with Normal.
 	std::string query = StringFormat("REPLACE INTO character_inventory "
-		"(id, slotid, itemid, charges, custom_data)"
-		" VALUES(%lu,%lu,%lu,%lu,'%s')",
+		"(id, slotid, itemid, charges, custom_data, item_tier)"
+		" VALUES(%lu,%lu,%lu,%lu,'%s',%u)",
 		(unsigned long)char_id, (unsigned long)slot_id, (unsigned long)inst->GetItem()->ID,
 		(unsigned long)charges,
-		inst->GetCustomDataString().c_str());
+		inst->GetCustomDataString().c_str(),
+		(unsigned)inst->GetItemTier());
 	auto results = QueryDatabase(query);
 
     // Save bag contents, if slot supports bag contents
@@ -283,11 +291,65 @@ bool SharedDatabase::SetStartingItems(PlayerProfile_Struct* pp, EQ::InventoryPro
 	return true;
 }
 
+// HEROIC_PHASE2A: reconstruct one character inventory item from a stored row.
+// Always starts from the live shared-memory base definition (`item`, which is
+// the result of GetItem(item_id)); tier overrides are applied to a by-value
+// copy, never to the shared definition, so repeated zoning/relog/restart
+// cycles can never accumulate stat bonuses (Heroic 5500 is always damage 10).
+//
+//   * stored_tier == Normal: exact legacy behavior (CreateBaseItem).
+//   * stored_tier is a supported tier with a definition: canonical
+//     CreateTieredItem reconstruction.
+//   * stored_tier is unrecognized or creation fails: log it, reconstruct with
+//     base stats but preserve the stored value verbatim on the instance, so a
+//     subsequent inventory save does not silently overwrite the tier with
+//     Normal.
+static EQ::ItemInstance* ReconstructInventoryItem(
+	SharedDatabase* db,
+	const EQ::ItemData* item,
+	int8 charges,
+	uint8 stored_tier,
+	uint32 char_id,
+	int16 slot_id)
+{
+	if (stored_tier == static_cast<uint8>(EQ::ItemTier::Normal)) {
+		return db->CreateBaseItem(item, charges);
+	}
+
+	// Any uint8 value is a valid ItemTier (fixed underlying type); the lookup
+	// below simply fails for values without a definition.
+	const auto tier = static_cast<EQ::ItemTier>(stored_tier);
+	if (EQ::FindItemTierDefinition(item->ID, tier)) {
+		EQ::ItemInstance* inst = db->CreateTieredItem(item, tier, charges);
+		if (inst) {
+			return inst;
+		}
+		LogError(
+			"ReconstructInventoryItem: tiered item creation failed for charid [{}] slot [{}] item [{}] tier [{}]; keeping base stats.",
+			char_id,
+			slot_id,
+			item->ID,
+			static_cast<unsigned>(stored_tier)
+		);
+	} else {
+		LogError(
+			"ReconstructInventoryItem: unknown item tier [{}] for charid [{}] slot [{}] item [{}]; keeping base stats and preserving the stored tier value.",
+			static_cast<unsigned>(stored_tier),
+			char_id,
+			slot_id,
+			item->ID
+		);
+	}
+
+	// Safe fallback: base stats, stored tier preserved verbatim.
+	return db->CreateBaseItem(item, charges, stored_tier);
+}
+
 // Overloaded: Retrieve character inventory based on character id
 bool SharedDatabase::GetInventory(uint32 char_id, EQ::InventoryProfile* inv)
 {
 	// Retrieve character inventory
-	std::string query = StringFormat("SELECT slotid, itemid, charges, custom_data "
+	std::string query = StringFormat("SELECT slotid, itemid, charges, custom_data, item_tier "
                                     "FROM character_inventory WHERE id = %i ORDER BY slotid", char_id);
     auto results = QueryDatabase(query);
     if (!results.Success()) {
@@ -299,6 +361,7 @@ bool SharedDatabase::GetInventory(uint32 char_id, EQ::InventoryProfile* inv)
         int16 slot_id	= atoi(row[0]);
         uint32 item_id	= atoi(row[1]);
         uint16 charges	= atoi(row[2]);
+        uint8 item_tier	= row[4] ? static_cast<uint8>(atoi(row[4])) : static_cast<uint8>(EQ::ItemTier::Normal);
 
         const EQ::ItemData* item = GetItem(item_id);
 
@@ -314,7 +377,7 @@ bool SharedDatabase::GetInventory(uint32 char_id, EQ::InventoryProfile* inv)
 
         int16 put_slot_id = INVALID_INDEX;
 
-		EQ::ItemInstance* inst = CreateBaseItem(item, charges);
+		EQ::ItemInstance* inst = ReconstructInventoryItem(this, item, charges, item_tier, char_id, slot_id);
 
 		if (inst == nullptr)
 			continue;
@@ -374,7 +437,7 @@ bool SharedDatabase::GetInventory(uint32 char_id, EQ::InventoryProfile* inv)
 bool SharedDatabase::GetInventory(uint32 account_id, char* name, EQ::InventoryProfile* inv)
 {
 	// Retrieve character inventory
-	std::string query = StringFormat("SELECT ci.slotid, ci.itemid, ci.charges, ci.custom_data "
+	std::string query = StringFormat("SELECT ci.slotid, ci.itemid, ci.charges, ci.custom_data, ci.item_tier "
                                     "FROM character_inventory ci INNER JOIN character_data ch "
                                     "ON ch.id = ci.id WHERE ch.name = '%s' AND ch.account_id = %i ORDER BY ci.slotid",
                                     name, account_id);
@@ -389,13 +452,14 @@ bool SharedDatabase::GetInventory(uint32 account_id, char* name, EQ::InventoryPr
         int16 slot_id	= atoi(row[0]);
         uint32 item_id	= atoi(row[1]);
         int8 charges	= atoi(row[2]);
+        uint8 item_tier	= row[4] ? static_cast<uint8>(atoi(row[4])) : static_cast<uint8>(EQ::ItemTier::Normal);
 
         const EQ::ItemData* item = GetItem(item_id);
         int16 put_slot_id = INVALID_INDEX;
         if(!item)
             continue;
 
-		EQ::ItemInstance* inst = CreateBaseItem(item, charges);
+		EQ::ItemInstance* inst = ReconstructInventoryItem(this, item, charges, item_tier, 0, slot_id);
 
 		if (inst == nullptr)
 			continue;
@@ -826,7 +890,7 @@ EQ::ItemInstance* SharedDatabase::CreateItem(const EQ::ItemData* item, int8 char
 	return inst;
 }
 
-EQ::ItemInstance* SharedDatabase::CreateBaseItem(const EQ::ItemData* item, int8 charges)
+EQ::ItemInstance* SharedDatabase::CreateBaseItem(const EQ::ItemData* item, int8 charges, uint8 tier)
 {
 	EQ::ItemInstance* inst = nullptr;
 	if (item) {
@@ -835,7 +899,7 @@ EQ::ItemInstance* SharedDatabase::CreateBaseItem(const EQ::ItemData* item, int8 
 		if (charges == 0 && item->MaxCharges == -1)
 			charges = 1;
 
-		inst = new EQ::ItemInstance(item, charges);
+		inst = new EQ::ItemInstance(item, charges, tier);
 
 		if (inst == nullptr) {
 			LogError("Error: valid item data returned a null reference for EQ::ItemInstance creation in SharedDatabase::CreateBaseItem()");
@@ -846,6 +910,38 @@ EQ::ItemInstance* SharedDatabase::CreateBaseItem(const EQ::ItemData* item, int8 
 		inst->Initialize(this);
 	}
 	return inst;
+}
+
+// HEROIC_PHASE2A: canonical tiered-item creation. See common/shareddb.h and
+// common/item_tier.h. The single authoritative implementation used by GM
+// tierprobe creation, inventory reconstruction and tier-aware item links.
+EQ::ItemInstance* SharedDatabase::CreateTieredItem(const EQ::ItemData* item, EQ::ItemTier tier, int8 charges)
+{
+	if (!item) {
+		return nullptr;
+	}
+
+	// Normal items are exactly the legacy creation path: no overrides.
+	if (tier == EQ::ItemTier::Normal) {
+		return CreateBaseItem(item, charges);
+	}
+
+	if (!EQ::FindItemTierDefinition(item->ID, tier)) {
+		LogError("CreateTieredItem: no tier definition for item [{}] tier [{}]", item->ID, static_cast<unsigned>(static_cast<uint8>(tier)));
+		return nullptr;
+	}
+
+	// Always start from the shared-memory base definition: copy by value and
+	// override only Name and Damage (Delay and everything else are inherited).
+	// The shared definition itself is never modified, so repeated zoning,
+	// relogging or restarts can never accumulate additional bonuses.
+	EQ::ItemData variant = *item;
+	if (!EQ::ApplyItemTier(variant, tier)) {
+		LogError("CreateTieredItem: failed to apply tier [{}] to item [{}] (name does not fit?)", static_cast<unsigned>(static_cast<uint8>(tier)), item->ID);
+		return nullptr;
+	}
+
+	return CreateBaseItem(&variant, charges, static_cast<uint8>(tier));
 }
 
 int32 SharedDatabase::DeleteStalePlayerCorpses() 

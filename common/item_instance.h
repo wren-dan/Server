@@ -27,6 +27,7 @@ class ItemParse;			// Parses item packets
 
 #include "../common/eq_constants.h"
 #include "../common/item_data.h"
+#include "../common/item_tier.h"
 #include "../common/timer.h"
 #include "../common/deity.h"
 #include "../common/memory_buffer.h"
@@ -68,7 +69,13 @@ namespace EQ
 		/////////////////////////
 
 		// Constructors/Destructor
-		ItemInstance(const EQ::ItemData* item = nullptr, int8 charges = 0);
+		// tier is the stored item tier (EQ::ItemTier); it defaults to Normal.
+		// There is deliberately no tier setter: the tier must stay consistent
+		// with the effective item definition, so it is fixed at construction.
+		// Use SharedDatabase::CreateTieredItem / CreateBaseItem to build
+		// instances whose Name/Damage match the tier.
+		ItemInstance(const EQ::ItemData* item = nullptr, int8 charges = 0,
+			uint8 tier = static_cast<uint8>(EQ::ItemTier::Normal));
 
 		ItemInstance(SharedDatabase* db, int16 item_id, int8 charges = 0);
 
@@ -126,6 +133,12 @@ namespace EQ
 
 		int8 GetCharges() const { return m_charges; }
 		void SetCharges(int8 charges) { m_charges = charges; }
+
+		// Stored item tier (EQ::ItemTier values; see common/item_tier.h).
+		// Read-only: the tier is fixed at construction and must remain
+		// consistent with the effective item definition. Unknown stored
+		// values are preserved verbatim by the inventory load/save paths.
+		uint8 GetItemTier() const { return m_item_tier; }
 
 		uint32 GetPrice() const { return m_price; }
 		void SetPrice(uint32 price) { m_price = price; }
@@ -191,6 +204,7 @@ namespace EQ
 		ItemInstTypes			m_use_type {ItemInstNormal};	// Usage type for item
 		const EQ::ItemData*		m_item {nullptr};		// Ptr to item data
 		int8					m_charges {0};	// # of charges for chargeable items
+		uint8					m_item_tier {static_cast<uint8>(EQ::ItemTier::Normal)};	// Stored item tier (persisted in character_inventory.item_tier)
 		uint32					m_price {0};	// Bazaar /trader price
 		uint32					m_color{0};
 		uint32					m_merchantslot {0};

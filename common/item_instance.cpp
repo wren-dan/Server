@@ -52,12 +52,13 @@ static inline int32 GetNextItemInstSerialNumber() {
 //
 // class EQ::ItemInstance
 //
-EQ::ItemInstance::ItemInstance(const EQ::ItemData* item, int8 charges) {
+EQ::ItemInstance::ItemInstance(const EQ::ItemData* item, int8 charges, uint8 tier) {
 	if(item) {
 		m_item = new EQ::ItemData(*item);
 	}
 
 	m_charges = charges;
+	m_item_tier = tier;
 
 	if (m_item && m_item->IsClassCommon()) {
 		m_color = m_item->Color;
@@ -101,6 +102,7 @@ EQ::ItemInstance::ItemInstance(const ItemInstance& copy)
 	}
 
 	m_charges		= copy.m_charges;
+	m_item_tier		= copy.m_item_tier;
 	m_price			= copy.m_price;
 	m_color			= copy.m_color;
 	m_merchantslot	= copy.m_merchantslot;
