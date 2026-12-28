@@ -792,7 +792,11 @@ public:
 	void	DeleteItemInInventory(int16 slot_id, int8 quantity = 0, bool client_update = false, bool update_db = true);
 	bool	SwapItem(MoveItem_Struct* move_in);
 	void	SwapItemResync(MoveItem_Struct* move_slots);
-	void	PutLootInInventory(int16 slot_id, const EQ::ItemInstance &inst, LootItem** bag_item_data = 0);
+	// HEROIC_PHASE2B: returns false only when nothing was inserted (e.g. a bag
+	// child could not be reconstructed). A false result means the caller can
+	// safely retry or fall back without duplicating the item, and corpse row
+	// deletion must be skipped so the items stay on the corpse.
+	bool PutLootInInventory(int16 slot_id, const EQ::ItemInstance &inst, LootItem** bag_item_data = nullptr);
 	bool	AutoPutLootInInventory(EQ::ItemInstance& inst, bool try_worn = false, bool try_cursor = true, LootItem** bag_item_data = 0);
 	bool	SummonItem(uint32 item_id, int8 quantity = -1, uint16 to_slot = EQ::invslot::slotCursor, bool force_charges = false);
 	void	DropItem(int16 slot_id);

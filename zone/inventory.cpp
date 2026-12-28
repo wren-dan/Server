@@ -27,6 +27,9 @@
 #include "../common/repositories/character_corpse_items_repository.h"
 #include "queryserv.h"
 
+#include <memory>
+#include <vector>
+
 extern WorldServer worldserver;
 extern QueryServ* QServ;
 
@@ -674,11 +677,49 @@ bool Client::PutItemInInventory(int16 slot_id, const EQ::ItemInstance& inst, boo
 	CalcBonuses();
 }
 
-void Client::PutLootInInventory(int16 slot_id, const EQ::ItemInstance &inst, LootItem** bag_item_data)
+bool Client::PutLootInInventory(int16 slot_id, const EQ::ItemInstance &inst, LootItem** bag_item_data)
 {
-	LogInventoryDetail("Putting loot item [{}] ([{}]) into slot [{}]", inst.GetItem()->Name, inst.GetItem()->ID, slot_id);
-	m_inv.PutItem(slot_id, inst);
+	if (!inst.GetItem()) {
+		LogInventoryDetail("PutLootInInventory: null item definition for loot placement in slot [{}]", slot_id);
+		return false;
+	}
 
+	LogInventoryDetail("Putting loot item [{}] ([{}]) into slot [{}]", inst.GetItem()->Name, inst.GetItem()->ID, slot_id);
+
+	// HEROIC_PHASE2B: for bags, reconstruct every child with its own stored
+	// tier and charges BEFORE anything is inserted. A child that cannot be
+	// reconstructed aborts the whole placement with nothing inserted, so the
+	// caller keeps the corpse rows and the pickup can be retried — no partial
+	// bags and no item loss. Stats always come from the base definition;
+	// ownership is never derived from a name, link request or serial number.
+	std::vector<std::unique_ptr<EQ::ItemInstance>> bag_children;
+	if(bag_item_data)	// bag contents
+	{
+		bag_children.resize(EQ::invbag::SLOT_END - EQ::invbag::SLOT_BEGIN + 1);
+		for(int i = EQ::invbag::SLOT_BEGIN; i <= EQ::invbag::SLOT_END; i++)
+		{
+			if(bag_item_data[i] == nullptr)
+				continue;
+
+			const EQ::ItemData* sub_item_item_data = database.GetItem(bag_item_data[i]->item_id);
+			if (sub_item_item_data == nullptr) {
+				LogInventoryDetail("PutLootInInventory: bag child item [{}] (bag slot [{}], target slot [{}]) has no server definition; refusing to place a partial bag", bag_item_data[i]->item_id, i, slot_id);
+				Message(Chat::Red, "You cannot loot this container: an item inside it is missing from the server data.");
+				return false;
+			}
+
+			std::string reconstruct_context = StringFormat("charid %d bag slot %d child item %d", CharacterID(), i, bag_item_data[i]->item_id);
+			bag_children[i - EQ::invbag::SLOT_BEGIN].reset(
+				database.ReconstructItem(sub_item_item_data, bag_item_data[i]->charges, bag_item_data[i]->item_tier, reconstruct_context.c_str()));
+			if (!bag_children[i - EQ::invbag::SLOT_BEGIN]) {
+				LogInventoryDetail("PutLootInInventory: bag child item [{}] (bag slot [{}], target slot [{}]) could not be reconstructed; refusing to place a partial bag", bag_item_data[i]->item_id, i, slot_id);
+				Message(Chat::Red, "You cannot loot this container: an item inside it could not be reconstructed.");
+				return false;
+			}
+		}
+	}
+
+	m_inv.PutItem(slot_id, inst);
 	SendLootItemInPacket(&inst, slot_id);
 
 	if (slot_id == EQ::invslot::slotCursor) {
@@ -691,24 +732,23 @@ void Client::PutLootInInventory(int16 slot_id, const EQ::ItemInstance &inst, Loo
 	{
 		int16 interior_slot;
 		// solar: our bag went into slot_id, now let's pack the contents in
+		// (children were validated and reconstructed above; the recursive
+		// calls carry no bag_item_data, so placement here cannot fail)
 		for(int i = EQ::invbag::SLOT_BEGIN; i <= EQ::invbag::SLOT_END; i++)
 		{
-			if(bag_item_data[i] == nullptr)
+			auto& child = bag_children[i - EQ::invbag::SLOT_BEGIN];
+			if (!child)
 				continue;
 
-			const EQ::ItemData* sub_item_item_data = database.GetItem(bag_item_data[i]->item_id);
-			if (sub_item_item_data == nullptr)
-				continue;
-
-			const EQ::ItemInstance *bagitem = database.CreateItem(bag_item_data[i]->item_id, bag_item_data[i]->charges);
 			interior_slot = EQ::InventoryProfile::CalcSlotId(slot_id, i);
-			LogInventoryDetail("Putting bag loot item [{}] ([{}]) into slot [{}] (bag slot [{}])", inst.GetItem()->Name, inst.GetItem()->ID, interior_slot, i);
-			PutLootInInventory(interior_slot, *bagitem);
-			safe_delete(bagitem);
+			LogInventoryDetail("Putting bag loot item [{}] ([{}]) into slot [{}] (bag slot [{}])", child->GetItem()->Name, child->GetItem()->ID, interior_slot, i);
+			PutLootInInventory(interior_slot, *child);
 		}
 	}
 
+	// bag_children destroy here; any early return above already cleaned up.
 	CalcBonuses();
+	return true;
 }
 
 bool Client::TryStacking(EQ::ItemInstance* item, uint8 type, bool try_worn, bool try_cursor)
@@ -739,7 +779,7 @@ bool Client::TryStacking(EQ::ItemInstance* item, uint8 type, bool try_worn, bool
 							emptyslot = slotid;
 						}
 						// Partial stack found use this first
-						if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+						if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 							MoveItemCharges(*item, slotid, type);
 							CalcBonuses();
 							if(item->GetCharges())	// we didn't get them all
@@ -760,7 +800,7 @@ bool Client::TryStacking(EQ::ItemInstance* item, uint8 type, bool try_worn, bool
 	for (i = EQ::invslot::GENERAL_BEGIN; i <= EQ::invslot::GENERAL_END; i++)
 	{
 		EQ::ItemInstance* tmp_inst = m_inv.GetItem(i);
-		if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+		if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 			MoveItemCharges(*item, i, type);
 			CalcBonuses();
 			if(item->GetCharges())	// we didn't get them all
@@ -775,7 +815,7 @@ bool Client::TryStacking(EQ::ItemInstance* item, uint8 type, bool try_worn, bool
 			uint16 slotid = EQ::InventoryProfile::CalcSlotId(i, j);
 			EQ::ItemInstance* tmp_inst = m_inv.GetItem(slotid);
 
-			if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+			if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 				MoveItemCharges(*item, slotid, type);
 				CalcBonuses();
 				if(item->GetCharges())	// we didn't get them all
@@ -815,7 +855,7 @@ int16 Client::GetStackSlot(EQ::ItemInstance* item, bool try_worn, bool try_curso
 							emptyslot = slotid;
 						}
 						// Partial stack found use this first
-						if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+						if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 							return slotid;
 						}
 					}
@@ -831,7 +871,7 @@ int16 Client::GetStackSlot(EQ::ItemInstance* item, bool try_worn, bool try_curso
 	for (i = EQ::invslot::GENERAL_BEGIN; i <= EQ::invslot::GENERAL_END; i++)
 	{
 		EQ::ItemInstance* tmp_inst = m_inv.GetItem(i);
-		if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+		if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 			return i;
 		}
 	}
@@ -842,7 +882,7 @@ int16 Client::GetStackSlot(EQ::ItemInstance* item, bool try_worn, bool try_curso
 			uint16 slotid = EQ::InventoryProfile::CalcSlotId(i, j);
 			EQ::ItemInstance* tmp_inst = m_inv.GetItem(slotid);
 
-			if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE){
+			if(tmp_inst && tmp_inst->GetItem()->ID == item_id && tmp_inst->GetCharges() < EQMAC_STACKSIZE && tmp_inst->GetItemTier() == item->GetItemTier()){
 				return slotid;
 			}
 		}
@@ -946,10 +986,14 @@ bool Client::AutoPutLootInInventory(EQ::ItemInstance& inst, bool try_worn, bool 
 	// #3: put it in inventory
 	bool is_arrow = (inst.GetItem()->ItemType == EQ::item::ItemTypeArrow) ? true : false;
 	int16 slot_id = m_inv.FindFreeSlot(inst.IsType(EQ::item::ItemClassBag), try_cursor, inst.GetItem()->Size, is_arrow);
+
 	if (slot_id != INVALID_INDEX)
 	{
-		PutLootInInventory(slot_id, inst, bag_item_data);
-		return true;
+		// HEROIC_PHASE2B: propagate the placement result. PutLootInInventory
+		// returns false only when nothing was inserted (a bag child could not
+		// be reconstructed), so false here means the caller can safely retry
+		// or fall back without duplicating the item.
+		return PutLootInInventory(slot_id, inst, bag_item_data);
 	}
 
 	return false;
@@ -1249,7 +1293,7 @@ bool Client::SwapItem(MoveItem_Struct* move_in) {
 				const EQ::ItemData* src_item = src_inst->GetItem();
 				if (world_item && src_item) {
 					// Case 2: Same item on cursor, stacks, transfer of charges needed
-					if ((world_item->ID == src_item->ID) && src_inst->IsStackable()) {
+					if ((world_item->ID == src_item->ID) && src_inst->IsStackable() && src_inst->GetItemTier() == world_inst->GetItemTier()) {
 						int16 world_charges = world_inst->GetCharges();
 						int16 src_charges = src_inst->GetCharges();
 
@@ -2081,7 +2125,7 @@ bool Client::MoveItemToInventory(EQ::ItemInstance *ItemToReturn, bool UpdateClie
 
 			EQ::ItemInstance* InvItem = m_inv.GetItem(i);
 
-			if(InvItem && (InvItem->GetItem()->ID == ItemID) && (InvItem->GetCharges() < EQMAC_STACKSIZE)) {
+			if(InvItem && (InvItem->GetItem()->ID == ItemID) && (InvItem->GetCharges() < EQMAC_STACKSIZE) && (InvItem->GetItemTier() == ItemToReturn->GetItemTier())) {
 
 				int ChargeSlotsLeft = EQMAC_STACKSIZE - InvItem->GetCharges();
 
@@ -2111,7 +2155,7 @@ bool Client::MoveItemToInventory(EQ::ItemInstance *ItemToReturn, bool UpdateClie
 				uint8 BagSlot;
 				for (BagSlot = EQ::invbag::SLOT_BEGIN; BagSlot < BagSize; BagSlot++) {
 					InvItem = m_inv.GetItem(BaseSlotID + BagSlot);
-					if (InvItem && (InvItem->GetItem()->ID == ItemID) &&
+					if (InvItem && (InvItem->GetItem()->ID == ItemID) && (InvItem->GetItemTier() == ItemToReturn->GetItemTier()) &&
 						(InvItem->GetCharges() < EQMAC_STACKSIZE)) {
 
 						int ChargeSlotsLeft = EQMAC_STACKSIZE - InvItem->GetCharges();

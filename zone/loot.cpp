@@ -289,7 +289,11 @@ void NPC::AddLootDrop(
 		return;
 	}
 
-	auto item = new LootItem;
+	// HEROIC_PHASE2B: LootItem is a plain aggregate with no default
+	// constructor; `new LootItem` leaves fields uninitialized. Zero it so the
+	// stored tier (and every field not assigned below) is deterministically 0
+	// for ordinary NPC loot.
+	auto item = new LootItem{};
 
 	if (LogSys.log_settings[Logs::Loot].is_category_enabled == 1) {
 		EQ::SayLinkEngine linker;

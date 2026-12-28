@@ -3104,29 +3104,43 @@ uint32 ZoneDatabase::SaveCharacterCorpse(uint32 charid, const char* charname, ui
 		uint8 first_entry = 0;
 		for (unsigned int i = 0; i < corpse->itemcount; i++) {
 			if (first_entry != 1) {
+				// HEROIC_PHASE2B: item_tier carries the raw stored tier per entry
+				// (0 for ordinary items). The column defaults to 0, so
+				// pre-migration and legacy rows keep their behavior.
 				corpse_items_query = StringFormat("REPLACE INTO `character_corpse_items` \n"
-					" (corpse_id, equip_slot, item_id, charges) \n"
-					" VALUES (%u, %u, %u, %u) \n",
+					" (corpse_id, equip_slot, item_id, charges, item_tier) \n"
+					" VALUES (%u, %u, %u, %u, %u) \n",
 					last_insert_id,
 					corpse->items[i].equip_slot,
 					corpse->items[i].item_id,
-					corpse->items[i].charges
+					corpse->items[i].charges,
+					static_cast<unsigned>(corpse->items[i].item_tier)
 				);
 				first_entry = 1;
 			}
 			else {
-				corpse_items_query = corpse_items_query + StringFormat(", (%u, %u, %u, %u) \n",
+				corpse_items_query = corpse_items_query + StringFormat(", (%u, %u, %u, %u, %u) \n",
 					last_insert_id,
 					corpse->items[i].equip_slot,
 					corpse->items[i].item_id,
-					corpse->items[i].charges
+					corpse->items[i].charges,
+					static_cast<unsigned>(corpse->items[i].item_tier)
 				);
 			}
 		}
 	}
 
-	if (!corpse_items_query.empty())
-		QueryDatabase(corpse_items_query);
+	if (!corpse_items_query.empty()) {
+		// HEROIC_PHASE2B: surface item write failures instead of silently
+		// dropping them. The corpse header row is already inserted at this
+		// point; keep the original return value so the death transaction
+		// proceeds exactly as before (the original recovery path is
+		// preserved — a failed item write is logged, not rolled back).
+		auto item_results = QueryDatabase(corpse_items_query);
+		if (!item_results.Success()) {
+			LogErrorDetail("SaveCharacterCorpse: failed to save items for corpse [{}] (charid [{}]): {}", last_insert_id, charid, item_results.ErrorMessage());
+		}
+	}
 
 	return last_insert_id;
 }
@@ -3232,22 +3246,27 @@ bool ZoneDatabase::SaveCharacterCorpseBackup(uint32 corpse_id, uint32 charid, co
 	uint8 first_entry = 0;
 	for (unsigned int i = 0; i < corpse->itemcount; i++) {
 		if (first_entry != 1){
+			// HEROIC_PHASE2B: item_tier carries the raw stored tier per entry
+			// (0 for ordinary items). The column defaults to 0, so
+			// pre-migration and legacy rows keep their behavior.
 			query = StringFormat("REPLACE INTO `character_corpse_items_backup` \n"
-				" (corpse_id, equip_slot, item_id, charges) \n"
-				" VALUES (%u, %u, %u, %u) \n",
+				" (corpse_id, equip_slot, item_id, charges, item_tier) \n"
+				" VALUES (%u, %u, %u, %u, %u) \n",
 				corpse_id, 
 				corpse->items[i].equip_slot,
 				corpse->items[i].item_id,
-				corpse->items[i].charges
+				corpse->items[i].charges,
+				static_cast<unsigned>(corpse->items[i].item_tier)
 			);
 			first_entry = 1;
 		}
 		else{ 
-			query = query + StringFormat(", (%u, %u, %u, %u) \n",
+			query = query + StringFormat(", (%u, %u, %u, %u, %u) \n",
 				corpse_id,
 				corpse->items[i].equip_slot,
 				corpse->items[i].item_id,
-				corpse->items[i].charges
+				corpse->items[i].charges,
+				static_cast<unsigned>(corpse->items[i].item_tier)
 			);
 		}
 	}
@@ -3386,6 +3405,13 @@ bool ZoneDatabase::LoadCharacterCorpseData(uint32 corpse_id, CharacterCorpseEntr
 		corpse_id
 	);
 	auto results = QueryDatabase(query);
+	// HEROIC_PHASE2B: check query success before treating a failed read as an
+	// empty corpse; the caller (LoadCharacterCorpseEntity) turns a false
+	// result into a null corpse so the intact database rows are preserved.
+	if (!results.Success()) {
+		LogErrorDetail("LoadCharacterCorpseData: failed to load corpse header for corpse [{}]: {}", corpse_id, results.ErrorMessage());
+		return false;
+	}
 	uint16 i = 0;
 	for (auto& row = results.begin(); row != results.end(); ++row) {
 		corpse->locked = atoi(row[i++]);						// is_locked,
@@ -3427,7 +3453,8 @@ bool ZoneDatabase::LoadCharacterCorpseData(uint32 corpse_id, CharacterCorpseEntr
 		"SELECT                       \n"
 		"equip_slot,                  \n"
 		"item_id,                     \n"
-		"charges                      \n"
+		"charges,                     \n"
+		"item_tier                    \n"
 		"FROM                         \n"
 		"character_corpse_items       \n"
 		"WHERE `corpse_id` = %u\n"
@@ -3435,6 +3462,13 @@ bool ZoneDatabase::LoadCharacterCorpseData(uint32 corpse_id, CharacterCorpseEntr
 		corpse_id
 	);
 	results = QueryDatabase(query);
+	// HEROIC_PHASE2B: check query success before treating a failed read as an
+	// empty corpse; the caller turns a false result into a null corpse so the
+	// intact database rows are preserved.
+	if (!results.Success()) {
+		LogErrorDetail("LoadCharacterCorpseData: failed to load items for corpse [{}]: {}", corpse_id, results.ErrorMessage());
+		return false;
+	}
 
 	i = 0;
 	corpse->itemcount = results.RowCount();
@@ -3444,6 +3478,10 @@ bool ZoneDatabase::LoadCharacterCorpseData(uint32 corpse_id, CharacterCorpseEntr
 		corpse->items[i].equip_slot = atoi(row[r++]);		// equip_slot,
 		corpse->items[i].item_id = atoul(row[r++]); 		// item_id,
 		corpse->items[i].charges = atoi(row[r++]); 		// charges,
+		// HEROIC_PHASE2B: raw uint8 stored tier; 0 = Normal/legacy rows.
+		// Unknown values are preserved verbatim (static_cast wraps to the
+		// raw byte) and handled by ReconstructItem's base-stats fallback.
+		corpse->items[i].item_tier = static_cast<uint8>(atoi(row[r++]));	// item_tier
 		r = 0;
 		i++;
 	}
@@ -3726,7 +3764,14 @@ bool ZoneDatabase::CopyBackupCorpse(uint32 corpse_id) {
 	if (!tod_results.Success()){ 
 		return false;
 	}
-	std::string ci_query = StringFormat("REPLACE INTO `character_corpse_items` SELECT * from `character_corpse_items_backup` WHERE `corpse_id` = %d", corpse_id);
+	// HEROIC_PHASE2B: explicit column list instead of positional SELECT *, so
+	// the copy stays correct (and item_tier is carried over) even if the two
+	// tables' column order ever diverges.
+	std::string ci_query = StringFormat(
+		"REPLACE INTO `character_corpse_items` "
+		"(`corpse_id`, `equip_slot`, `item_id`, `charges`, `aug_1`, `aug_2`, `aug_3`, `aug_4`, `aug_5`, `serialnumber`, `item_tier`) "
+		"SELECT `corpse_id`, `equip_slot`, `item_id`, `charges`, `aug_1`, `aug_2`, `aug_3`, `aug_4`, `aug_5`, `serialnumber`, `item_tier` "
+		"from `character_corpse_items_backup` WHERE `corpse_id` = %d", corpse_id);
 	auto ci_results = QueryDatabase(ci_query);
 	if (!ci_results.Success()){ 
 		LogErrorDetail("CopyBackupCorpse() Error replacing items.");

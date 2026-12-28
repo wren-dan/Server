@@ -22,6 +22,7 @@
 #include "mob.h"
 #include "client.h"
 #include "../common/loot.h"
+#include "../common/item_tier.h"
 
 class Client;
 class EQApplicationPacket;
@@ -92,7 +93,11 @@ class Corpse : public Mob {
 	int32 GetPlayerKillItem() { return player_kill_item; } 
 	void RemoveItem(uint16 lootslot);
 	void RemoveItem(LootItem* item_data);
-	void AddItem(uint32 itemnum, int8 charges, int16 slot = 0);
+	// HEROIC_PHASE2B: item_tier is the raw stored tier for the corpse entry
+	// (EQ::ItemTier values; see common/item_tier.h). Defaults to zero (Normal)
+	// so ordinary callers keep exact legacy behavior; death transfers pass the
+	// source instance's GetItemTier().
+	void AddItem(uint32 itemnum, int8 charges, int16 slot = 0, uint8 item_tier = static_cast<uint8>(EQ::ItemTier::Normal));
 	
 	/* Corpse: Coin */
 	void SetCash(uint32 in_copper, uint32 in_silver, uint32 in_gold, uint32 in_platinum);

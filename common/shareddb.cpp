@@ -291,58 +291,61 @@ bool SharedDatabase::SetStartingItems(PlayerProfile_Struct* pp, EQ::InventoryPro
 	return true;
 }
 
-// HEROIC_PHASE2A: reconstruct one character inventory item from a stored row.
-// Always starts from the live shared-memory base definition (`item`, which is
-// the result of GetItem(item_id)); tier overrides are applied to a by-value
-// copy, never to the shared definition, so repeated zoning/relog/restart
-// cycles can never accumulate stat bonuses (Heroic 5500 is always damage 10).
+// HEROIC_PHASE2A/2B: reconstruct one stored item row into an instance. See
+// the declaration in common/shareddb.h. Always starts from the live
+// shared-memory base definition (`item`, which is the result of
+// GetItem(item_id)); tier overrides are applied to a by-value copy, never to
+// the shared definition, so repeated zoning/relog/restart cycles can never
+// accumulate stat bonuses (Heroic 5500 is always damage 10).
 //
 //   * stored_tier == Normal: exact legacy behavior (CreateBaseItem).
 //   * stored_tier is a supported tier with a definition: canonical
 //     CreateTieredItem reconstruction.
 //   * stored_tier is unrecognized or creation fails: log it, reconstruct with
 //     base stats but preserve the stored value verbatim on the instance, so a
-//     subsequent inventory save does not silently overwrite the tier with
-//     Normal.
-static EQ::ItemInstance* ReconstructInventoryItem(
-	SharedDatabase* db,
+//     subsequent save does not silently overwrite the tier with Normal.
+EQ::ItemInstance* SharedDatabase::ReconstructItem(
 	const EQ::ItemData* item,
 	int8 charges,
 	uint8 stored_tier,
-	uint32 char_id,
-	int16 slot_id)
+	const char* context)
 {
+	const char* ctx = context ? context : "(none)";
+
+	if (!item) {
+		LogError("ReconstructItem: null item definition [{}]", ctx);
+		return nullptr;
+	}
+
 	if (stored_tier == static_cast<uint8>(EQ::ItemTier::Normal)) {
-		return db->CreateBaseItem(item, charges);
+		return CreateBaseItem(item, charges);
 	}
 
 	// Any uint8 value is a valid ItemTier (fixed underlying type); the lookup
 	// below simply fails for values without a definition.
 	const auto tier = static_cast<EQ::ItemTier>(stored_tier);
 	if (EQ::FindItemTierDefinition(item->ID, tier)) {
-		EQ::ItemInstance* inst = db->CreateTieredItem(item, tier, charges);
+		EQ::ItemInstance* inst = CreateTieredItem(item, tier, charges);
 		if (inst) {
 			return inst;
 		}
 		LogError(
-			"ReconstructInventoryItem: tiered item creation failed for charid [{}] slot [{}] item [{}] tier [{}]; keeping base stats.",
-			char_id,
-			slot_id,
+			"ReconstructItem: tiered item creation failed for item [{}] tier [{}] [{}]; keeping base stats.",
 			item->ID,
-			static_cast<unsigned>(stored_tier)
+			static_cast<unsigned>(stored_tier),
+			ctx
 		);
 	} else {
 		LogError(
-			"ReconstructInventoryItem: unknown item tier [{}] for charid [{}] slot [{}] item [{}]; keeping base stats and preserving the stored tier value.",
+			"ReconstructItem: unknown item tier [{}] for item [{}] [{}]; keeping base stats and preserving the stored tier value.",
 			static_cast<unsigned>(stored_tier),
-			char_id,
-			slot_id,
-			item->ID
+			item->ID,
+			ctx
 		);
 	}
 
 	// Safe fallback: base stats, stored tier preserved verbatim.
-	return db->CreateBaseItem(item, charges, stored_tier);
+	return CreateBaseItem(item, charges, stored_tier);
 }
 
 // Overloaded: Retrieve character inventory based on character id
@@ -377,7 +380,8 @@ bool SharedDatabase::GetInventory(uint32 char_id, EQ::InventoryProfile* inv)
 
         int16 put_slot_id = INVALID_INDEX;
 
-		EQ::ItemInstance* inst = ReconstructInventoryItem(this, item, charges, item_tier, char_id, slot_id);
+        std::string reconstruct_context = StringFormat("charid %d inventory slot %d", char_id, slot_id);
+		EQ::ItemInstance* inst = ReconstructItem(item, charges, item_tier, reconstruct_context.c_str());
 
 		if (inst == nullptr)
 			continue;
@@ -459,7 +463,8 @@ bool SharedDatabase::GetInventory(uint32 account_id, char* name, EQ::InventoryPr
         if(!item)
             continue;
 
-		EQ::ItemInstance* inst = ReconstructInventoryItem(this, item, charges, item_tier, 0, slot_id);
+        std::string reconstruct_context = StringFormat("account %u name-lookup inventory slot %d", account_id, slot_id);
+		EQ::ItemInstance* inst = ReconstructItem(item, charges, item_tier, reconstruct_context.c_str());
 
 		if (inst == nullptr)
 			continue;

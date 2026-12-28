@@ -82,6 +82,21 @@ public:
 	// on a null item, an unsupported tier or a creation failure.
 	EQ::ItemInstance* CreateTieredItem(const EQ::ItemData* item, EQ::ItemTier tier, int8 charges=1);
 
+	// HEROIC_PHASE2B: shared tier-aware item reconstruction. Builds an item
+	// instance from a stored (base definition, charges, tier) triple. Used by
+	// the character inventory loaders and by player corpse item recovery
+	// (loot-window preview, pickup, bag contents, corpse-list links).
+	//   stored_tier == Normal        -> exact legacy behavior (CreateBaseItem).
+	//   supported tier + definition  -> canonical CreateTieredItem reconstruction.
+	//   unrecognized tier / failure  -> base stats, stored tier preserved
+	//                                  verbatim, logged with `context`.
+	// `context` is a short human-readable label for the logs, e.g.
+	// "charid 42 inventory slot 5" or "corpse 17 equip slot 3". Stats always
+	// come from the original definition; ownership is never derived from a
+	// name, link request or serial number. Returns nullptr only if `item` is
+	// null (an unrecognized tier still yields a base-stat instance).
+	EQ::ItemInstance* ReconstructItem(const EQ::ItemData* item, int8 charges, uint8 stored_tier, const char* context);
+
 		// Web Token Verification
 		bool VerifyToken(std::string token, int& status);
 

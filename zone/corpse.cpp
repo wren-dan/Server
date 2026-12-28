@@ -75,7 +75,15 @@ Corpse* Corpse::LoadCharacterCorpseEntity(uint32 in_dbid, uint32 in_charid, std:
 	uint32 item_count = database.GetCharacterCorpseItemCount(in_dbid);
 	auto buffer = new char[sizeof(CharacterCorpseEntry) + (item_count * sizeof(LootItem))];
 	CharacterCorpseEntry *ce = (CharacterCorpseEntry*)buffer;
-	database.LoadCharacterCorpseData(in_dbid, ce);
+	// HEROIC_PHASE2B: check the load result before treating a failed read as
+	// an empty corpse. A failed load must not produce a corpse entity (empty
+	// or garbage) that could then be depopped or looted over the intact
+	// database rows; return null so callers keep their existing not-found
+	// handling and the rows remain available for a retry.
+	if (!database.LoadCharacterCorpseData(in_dbid, ce)) {
+		safe_delete_array(ce);
+		return nullptr;
+	}
 
 	LootItems itemlist;
 	LootItem* tmp = nullptr;
@@ -439,7 +447,7 @@ Corpse::Corpse(Client* client, int32 in_rezexp, uint8 in_killedby) : Mob (
 			// see if we have any non-soulboud items left in cursor queue
 			while ( (item = client->GetInv().PopItem(EQ::invslot::slotCursor)) ) {
 				if (item && !item->GetItem()->Soulbound) // soulbound were moved earlier
-					AddItem(item->GetItem()->ID, item->GetCharges(), i++);
+					AddItem(item->GetItem()->ID, item->GetCharges(), i++, item->GetItemTier());
 			}
 			if (i > (EQ::invslot::CURSOR_QUEUE_BEGIN + 1)) {
 				// now wipe out the cursor items in the db
@@ -484,7 +492,7 @@ std::list<uint32> Corpse::MoveItemToCorpse(Client *client, EQ::ItemInstance *ite
 	EQ::ItemInstance *interior_item;
 	std::list<uint32> returnlist;
 
-	AddItem(item->GetItem()->ID, item->GetCharges(), equipslot);
+	AddItem(item->GetItem()->ID, item->GetCharges(), equipslot, item->GetItemTier());
 	returnlist.push_back(equipslot);
 
 	// Qualified bag slot iterations. processing bag slots that don't exist is probably not a good idea.
@@ -502,7 +510,7 @@ std::list<uint32> Corpse::MoveItemToCorpse(Client *client, EQ::ItemInstance *ite
 
 			if (interior_item && !interior_item->GetItem()->Soulbound) 
 			{
-				AddItem(interior_item->GetItem()->ID, interior_item->GetCharges(), interior_slot);
+				AddItem(interior_item->GetItem()->ID, interior_item->GetCharges(), interior_slot, interior_item->GetItemTier());
 				returnlist.push_back(EQ::InventoryProfile::CalcSlotId(equipslot, bagindex));
 				client->DeleteItemInInventory(interior_slot);
 			}
@@ -775,20 +783,24 @@ uint32 Corpse::CountItems() {
 	return itemlist.size();
 }
 
-void Corpse::AddItem(uint32 itemnum, int8 charges, int16 slot) {
+void Corpse::AddItem(uint32 itemnum, int8 charges, int16 slot, uint8 item_tier) {
 	if (!database.GetItem(itemnum))
 		return;
 
-	LogInventoryDetail("(Corpse) AddItem(itemnum: [{}], charges: [{}], slot: [{}])", itemnum, charges, slot);
+	LogInventoryDetail("(Corpse) AddItem(itemnum: [{}], charges: [{}], slot: [{}], item_tier: [{}])", itemnum, charges, slot, static_cast<unsigned>(item_tier));
 
 	is_corpse_changed = true;
 
 	auto item = new LootItem;
-	
+
 	memset(item, 0, sizeof(LootItem));
 	item->item_id = itemnum;
 	item->charges = charges;
 	item->equip_slot = slot;
+	// HEROIC_PHASE2B: store the raw tier from the source instance (0 = Normal
+	// for every ordinary caller). Persisted via SaveCharacterCorpse/
+	// SaveCharacterCorpseBackup and restored on corpse load/loot.
+	item->item_tier = item_tier;
 
 	itemlist.push_back(item);
 
@@ -1208,7 +1220,17 @@ void Corpse::MakeLootRequestPackets(Client* client, const EQApplicationPacket* a
 						item = database.GetItem(item_data->item_id);
 						if(client && item && (item_data->quest == 0 || (item_data->quest == 1 && item->NoDrop != 0))) 
 						{
-							EQ::ItemInstance* inst = database.CreateItem(item, item_data->charges);
+							// HEROIC_PHASE2B: reconstruct tiered player corpse entries with
+							// their stored tier so the loot window shows the same item
+							// pickup will place. Ordinary entries (tier 0/Normal, including
+							// all NPC loot) take the legacy creation path unchanged.
+							EQ::ItemInstance* inst = nullptr;
+							if (item_data->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
+								std::string reconstruct_context = StringFormat("corpse %u equip slot %d loot preview", corpse_db_id, item_data->equip_slot);
+								inst = database.ReconstructItem(item, item_data->charges, item_data->item_tier, reconstruct_context.c_str());
+							} else {
+								inst = database.CreateItem(item, item_data->charges);
+							}
 							if(inst) {
 								// SlotGeneral1 is the corpse inventory start offset for Ti(EMu) - CORPSE_END = SlotGeneral1 + SlotCursor
 								client->SendItemPacket(i, inst, ItemPacketLoot);
@@ -1327,7 +1349,15 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 
 	if (item != 0) {
 		if (item_data){
-			inst = database.CreateItem(item, item_data ? item_data->charges : 0);
+			// HEROIC_PHASE2B: player corpse entries carry their stored tier;
+			// ordinary entries (tier 0/Normal, including all NPC loot) take the
+			// legacy creation path unchanged.
+			if (item_data->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
+				std::string reconstruct_context = StringFormat("corpse %u equip slot %d loot pickup", corpse_db_id, item_data->equip_slot);
+				inst = database.ReconstructItem(item, item_data->charges, item_data->item_tier, reconstruct_context.c_str());
+			} else {
+				inst = database.CreateItem(item, item_data->charges);
+			}
 		}
 		else {
 			inst = database.CreateItem(item);
@@ -1357,6 +1387,30 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 						delete inst;
 						return;
 					}
+				}
+			}
+		}
+
+		// HEROIC_PHASE2B follow-up: a bag child with no server definition makes
+		// PutLootInInventory refuse the whole bag and keep the corpse rows for
+		// retry, but that validation runs after the EVENT_LOOT quest callbacks
+		// below. Validate the children first so a rejected pickup cannot repeat
+		// its quest side effects on every retry. ReconstructItem only fails on a
+		// missing definition, so this covers PutLootInInventory's abort condition.
+		if (item && item->IsClassBag() && bag_item_data) {
+			for (int i = 0; i < 10; i++) {
+				if (!bag_item_data[i])
+					continue;
+				if (database.GetItem(bag_item_data[i]->item_id) == nullptr) {
+					LogInventoryDetail("LootCorpseItem: bag child item [{}] (bag slot [{}]) has no server definition; refusing the pickup before the EVENT_LOOT callbacks", bag_item_data[i]->item_id, i);
+					client->Message(Chat::Red, "You cannot loot this container: an item inside it is missing from the server data.");
+					SendEndLootErrorPacket(client);
+					/* Unlock corpse for others */
+					if (this->being_looted_by == client->GetID()) {
+						ResetLooter();
+					}
+					safe_delete(inst);
+					return;
 				}
 			}
 		}
@@ -1391,12 +1445,28 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 		}
 
 		/* First add it to the looter - this will do the bag contents too */
+		// HEROIC_PHASE2B: PutLootInInventory returns false only when nothing
+		// was inserted (a bag child could not be reconstructed), so the cursor
+		// fallback below cannot duplicate the item, and a failed placement
+		// must NOT delete the corpse rows below — the items stay on the
+		// corpse and the pickup can be retried.
+		bool placed = true;
 		if (lootitem->auto_loot) {
 			if (!client->AutoPutLootInInventory(*inst, true, true, bag_item_data))
-				client->PutLootInInventory(EQ::invslot::slotCursor, *inst, bag_item_data);
+				placed = client->PutLootInInventory(EQ::invslot::slotCursor, *inst, bag_item_data);
 		}
 		else {
-			client->PutLootInInventory(EQ::invslot::slotCursor, *inst, bag_item_data);
+			placed = client->PutLootInInventory(EQ::invslot::slotCursor, *inst, bag_item_data);
+		}
+		if (!placed) {
+			client->Message(Chat::Red, "You cannot loot this item right now.");
+			SendEndLootErrorPacket(client);
+			/* Unlock corpse for others */
+			if (this->being_looted_by == client->GetID()) {
+				ResetLooter();
+			}
+			safe_delete(inst);
+			return;
 		}
 
 		/* Remove it from Corpse */
@@ -1522,9 +1592,26 @@ void Corpse::QueryLoot(Client* to) {
 				continue;
 			}
 
+			// HEROIC_PHASE2B: tiered player corpse entries use an instance-based
+			// link so the tiered name (and the tier-aware link response)
+			// survives the corpse listing. Ordinary entries (tier 0/Normal,
+			// including all NPC loot) keep the legacy loot-item link.
 			EQ::SayLinkEngine linker;
-			linker.SetLinkType(EQ::saylink::SayLinkLootItem);
-			linker.SetLootData(current_item);
+			EQ::ItemInstance* link_inst = nullptr;
+			if (IsPlayerCorpse() && current_item->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
+				const EQ::ItemData* base_item = database.GetItem(current_item->item_id);
+				if (base_item) {
+					std::string reconstruct_context = StringFormat("corpse %u equip slot %d corpse-list link", corpse_db_id, current_item->equip_slot);
+					link_inst = database.ReconstructItem(base_item, current_item->charges, current_item->item_tier, reconstruct_context.c_str());
+				}
+			}
+			if (link_inst) {
+				linker.SetLinkType(EQ::saylink::SayLinkItemInst);
+				linker.SetItemInst(link_inst);
+			} else {
+				linker.SetLinkType(EQ::saylink::SayLinkLootItem);
+				linker.SetLootData(current_item);
+			}
 
 			to->Message(
 				Chat::White,
@@ -1540,9 +1627,10 @@ void Corpse::QueryLoot(Client* to) {
 							current_item->charges
 						) :
 						""
-						)
+					)
 				).c_str()
 			);
+			safe_delete(link_inst);
 			item_count++;
 		}
 	}
