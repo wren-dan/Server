@@ -9,6 +9,16 @@ struct LootItem {
 	uint32  item_id;
 	int16   equip_slot;
 	int8    charges;
+	// HEROIC_PHASE4: provenance flag -- set only for ordinary, non-global
+	// loot-table selection (NPC::AddLootDropTable reached via AddLootTable with
+	// is_global = false, including the unrestricted/limited branches and
+	// multiplier copies, and preserved by MoveItemToGeneralInventory). Every
+	// other producer (hand-ins, scripted/direct AddItem, quest/pet loot,
+	// merchants, trading restocks) keeps the default 0. Declared here to fill
+	// the existing trailing alignment padding after `charges`, so the struct
+	// stays 16 bytes, trivially copyable and layout-compatible with the
+	// CharacterCorpseEntry items[] buffer (asserted below).
+	uint8   from_loot_table;
 	uint16  lootslot;
 	uint8   min_level;
 	uint8   max_level;
@@ -27,5 +37,10 @@ struct LootItem {
 };
 
 typedef std::list<LootItem*> LootItems;
+
+// HEROIC_PHASE4: the struct must stay 16 bytes -- the CharacterCorpseEntry
+// items[] buffer and its raw memcpy copies (Corpse::Save /
+// LoadCharacterCorpseEntity) are layout-pinned by sizeof(LootItem).
+static_assert(sizeof(LootItem) == 16, "LootItem must remain 16 bytes (corpse buffer layout)");
 
 #endif

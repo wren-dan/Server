@@ -42,6 +42,7 @@ SET(common_sources
     item_data.cpp
     item_instance.cpp
     item_tier.cpp
+    item_tier_loot.cpp
     json_config.cpp
     light_source.cpp
     md5.cpp

@@ -7,6 +7,7 @@
 #include "skills.h"
 #include "spdat.h"
 #include "item_instance.h"
+#include "item_tier_loot.h"
 #include "fixed_memory_hash_set.h"
 #include "fixed_memory_variable_hash_set.h"
 #include "say_link.h"
@@ -112,6 +113,16 @@ public:
 	bool LoadItemTierCatalog();
 	std::shared_ptr<const EQ::ItemTierCatalog> GetItemTierCatalog() const;
 
+	// HEROIC_PHASE4: bulk-load the item_tier_loot_rules configuration (zone
+	// processes only) after the Phase 3 catalog is ready, validate it fully
+	// and publish it atomically. Unlike the catalog, a failure here is NOT
+	// fatal: nothing is published, automatic NPC loot tier rolls are disabled
+	// for this process and the caller logs the specific error. An empty table
+	// is a successful load with no rules (the shipped default -- the rollout is
+	// dark until rules are explicitly enabled).
+	bool LoadItemTierLootRules();
+	std::shared_ptr<const EQ::ItemTierLootRules> GetItemTierLootRules() const;
+
 		// Web Token Verification
 		bool VerifyToken(std::string token, int& status);
 
@@ -165,6 +176,11 @@ protected:
 		// that keep a swapped-out catalog alive across a remap.
 		mutable std::mutex                           m_item_tier_catalog_mutex;
 		std::shared_ptr<const EQ::ItemTierCatalog>   m_item_tier_catalog;
+
+	// HEROIC_PHASE4: immutable NPC loot tier rules (see LoadItemTierLootRules).
+	// Guarded by m_item_tier_loot_rules_mutex; readers hold shared_ptr copies.
+	mutable std::mutex                           m_item_tier_loot_rules_mutex;
+	std::shared_ptr<const EQ::ItemTierLootRules> m_item_tier_loot_rules;
 };
 
 #endif /*SHAREDDB_H_*/

@@ -2115,6 +2115,15 @@ void NPC::CreateCorpse(Mob* killer, bool &corpse_bool)
 	if (GetOwner() && GetOwner()->IsClient())
 		is_client_pet = true;
 
+	// HEROIC_PHASE4: roll the equipment tier once per eligible, explicitly
+	// configured loot-table entry. Runs after the level filtering above
+	// (CheckMinMaxLevel) and the pet/owner checks, before m_loot_items is
+	// transferred to the Corpse below. Owned/charmed, summoned, swarm/Zomm and
+	// orphaned pets are excluded inside the helper (spawn-time states that
+	// survive owner loss). No rules loaded (the shipped default) means no rolls
+	// and no gameplay RNG consumed.
+	RollItemTierLootTiers();
+
 	auto corpse = new Corpse(this, &m_loot_items, GetNPCTypeID(), &NPCTypedata, 
 		level > 54 ? RuleI(NPC, MajorNPCCorpseDecayTimeMS) : RuleI(NPC, MinorNPCCorpseDecayTimeMS),
 		is_client_pet);

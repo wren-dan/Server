@@ -186,7 +186,8 @@ public:
 	void AddItem(uint32 itemid, int8 charges, bool equipitem = true, bool quest = false);
 	void AddLootTable();
 	void AddLootTable(uint32 loottable_id, bool is_global = false);
-	void AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop);
+	void AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop, bool from_loot_table = false);
+	void RollItemTierLootTiers();
 	void CheckGlobalLootTables();
 	void RemoveItem(LootItem *item_data, uint8 quantity = 0);
 	void 	ClearLootItems();
@@ -232,7 +233,8 @@ public:
 		bool wearchange = false, 
 		bool quest = false, 
 		bool pet = false, 
-		bool force_equip = false
+		bool force_equip = false,
+		bool from_loot_table = false
 	);
 
 	void	DeleteEquipment(int16 slotid);

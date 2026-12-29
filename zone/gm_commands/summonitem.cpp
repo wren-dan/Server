@@ -25,6 +25,10 @@
 //   #summonitem tierprobe                             -> usage
 //   #summonitem tierprobe <mode>                      -> mode, default item
 //   #summonitem tierprobe <mode> <item id>            -> mode, explicit item
+//   #summonitem tierprobe lootroll <npc type id> <item id>
+//                                                     -> read-only effective
+//                                                        tier distribution for
+//                                                        one loot rule pair
 //   modes: normal | heroic | legendary | show | preview
 //
 // show/preview are display-only and never create items; preview compares
@@ -57,6 +61,122 @@ namespace {
 	std::string tierprobe_tier_name(uint32 item_id, uint8 tier_value)
 	{
 		return TierprobeItemName(item_id, static_cast<EQ::ItemTier>(tier_value));
+	}
+
+	// Strict parse of a bounded positive decimal token (digits only, no
+	// narrowing wrap, no truncated Seperator view). Used for the lootroll
+	// npc_type_id argument; item ids keep the stricter
+	// EQ::ParseEnrollableItemId range check.
+	bool tierprobe_parse_bounded_id(const char *raw, uint64 max_value, uint32 &out, std::string &error)
+	{
+		if (!raw || !*raw || strlen(raw) >= 100) {
+			error = "id argument is empty or too long";
+			return false;
+		}
+		uint64 value = 0;
+		for (const char *p = raw; *p; ++p) {
+			if (*p < '0' || *p > '9') {
+				error = "id argument must be digits only";
+				return false;
+			}
+			value = value * 10 + static_cast<uint64>(*p - '0');
+			if (value > max_value) {
+				error = "id argument is out of range";
+				return false;
+			}
+		}
+		if (value < 1) {
+			error = "id argument must be positive";
+			return false;
+		}
+		out = static_cast<uint32>(value);
+		return true;
+	}
+
+	// HEROIC_PHASE4: read-only effective-distribution report for one
+	// (npc_type_id, item_id) pair. Uses the production resolver over all
+	// 10000 draws with the CURRENT catalog grant flags, so suppressed grants
+	// are visible. Never spawns items and never consumes gameplay RNG.
+	void tierprobe_lootroll(Client *c, uint32 npc_type_id, uint32 item_id)
+	{
+		const auto rules = database.GetItemTierLootRules();
+		if (!rules) {
+			c->Message(Chat::White, "tierprobe lootroll: no loot rules are loaded for this process; automatic rolls are disabled.");
+			return;
+		}
+
+		const EQ::ItemTierLootRule *rule = rules->Find(npc_type_id, item_id);
+		if (!rule) {
+			c->Message(
+				Chat::White,
+				"tierprobe lootroll: no rule for NPC type %u / item %u (exact pairs only; no wildcards).",
+				npc_type_id,
+				item_id
+			);
+			return;
+		}
+
+		c->Message(
+			Chat::White,
+			"tierprobe lootroll: NPC type %u / item %u: enabled=%s heroic_bp=%u legendary_bp=%u (sum=%u).",
+			npc_type_id,
+			item_id,
+			rule->enabled ? "yes" : "no",
+			rule->heroic_bp,
+			rule->legendary_bp,
+			rule->heroic_bp + rule->legendary_bp
+		);
+
+		if (!rule->enabled) {
+			c->Message(Chat::White, "tierprobe lootroll: rule is disabled; no rolls occur for this pair.");
+			return;
+		}
+
+		const auto catalog = database.GetItemTierCatalog();
+		if (!catalog) {
+			c->Message(Chat::White, "tierprobe lootroll: the item tier catalog is not loaded; rolls cannot be evaluated.");
+			return;
+		}
+
+		if (!catalog->IsEnrolled(item_id)) {
+			c->Message(Chat::White, "tierprobe lootroll: item %u is not enrolled in the item tier catalog; rolls fall to Normal.", item_id);
+			return;
+		}
+
+		const bool heroic_grant = catalog->AllowsNewGrant(item_id, static_cast<uint8>(EQ::ItemTier::Heroic));
+		const bool legendary_grant = catalog->AllowsNewGrant(item_id, static_cast<uint8>(EQ::ItemTier::Legendary));
+
+		// Effective distribution over every draw with the production resolver.
+		uint32 counts[3] = { 0, 0, 0 };
+		for (uint32 draw = 0; draw < 10000; ++draw) {
+			counts[static_cast<unsigned>(EQ::ResolveItemTierLootRoll(draw, rule->heroic_bp, rule->legendary_bp, heroic_grant, legendary_grant))]++;
+		}
+
+		// Percentages of 10000 draws at two decimal places: integer division
+		// would truncate a single-basis-point rate (0.01%) to a misleading 0%.
+		char pct_normal[16] = { 0 };
+		char pct_heroic[16] = { 0 };
+		char pct_legendary[16] = { 0 };
+		std::snprintf(pct_normal, sizeof(pct_normal), "%.2f", counts[0] / 100.0);
+		std::snprintf(pct_heroic, sizeof(pct_heroic), "%.2f", counts[1] / 100.0);
+		std::snprintf(pct_legendary, sizeof(pct_legendary), "%.2f", counts[2] / 100.0);
+
+		c->Message(
+			Chat::White,
+			"tierprobe lootroll: grants heroic=%s legendary=%s; distribution of 10000 draws: Normal=%u (%s%%), Heroic=%u (%s%%), Legendary=%u (%s%%).",
+				heroic_grant ? "allowed" : "disabled",
+				legendary_grant ? "allowed" : "disabled",
+			counts[0], pct_normal,
+			counts[1], pct_heroic,
+			counts[2], pct_legendary
+		);
+
+		if (!heroic_grant || !legendary_grant) {
+			c->Message(
+				Chat::White,
+				"tierprobe lootroll: disabled tier probabilities fall to Normal and are never redistributed; new grants are refused while the flags stay off."
+			);
+		}
 	}
 
 	// Compact "relevant effective stats" line: weapon damage/delay plus armor
@@ -626,8 +746,49 @@ void command_summonitem(Client *c, const Seperator *sep)
 			return;
 		}
 
+		// HEROIC_PHASE4: lootroll takes two explicit ids (npc type, item) and is
+		// read-only; handle it before the argnum/parse flow below so its
+		// four-token shape never falls through to the item-id path.
+		//
+		// Seperator counts a trailing delimiter as one extra argument and the
+		// final unquoted token is written to arg[argnum] WITHOUT incrementing
+		// argnum. So the canonical form yields argnum == 4, while a trailing
+		// space ("... 5500 ") or a quoted final id ("... \"5500\"") yields
+		// argnum == 5 with the item id still in arg[4] and arg[5] empty. Accept
+		// both shapes; any other argnum > 4 (a real extra token) is a usage
+		// error.
+		if (sep->argnum >= 4 && sep->argnum <= 5 && strcmp(sep->arg[2], "lootroll") == 0) {
+			if (sep->argnum == 5 && *sep->arg[5] != 0) {
+				c->Message(Chat::White, "Usage: #summonitem tierprobe [normal|heroic|legendary|show|preview] [item id] | tierprobe lootroll <npc type id> <item id>");
+				return;
+			}
+			uint32 npc_type_id = 0;
+			uint32 item_id = 0;
+			std::string id_error;
+			if (!tierprobe_parse_bounded_id(sep->arg[3], UINT32_MAX, npc_type_id, id_error)) {
+				c->Message(Chat::White, "tierprobe lootroll: %s", id_error.c_str());
+				return;
+			}
+			// Seperator truncates arg[] tokens to its 100-char arglen, so a
+			// longer token may be a truncated view of a longer argument (96
+			// leading zeros + 55009 cut to 100 chars parses to the enrolled
+			// 5500). Reject any token that reached the boundary rather than
+			// validate a partial value -- same check as the tierprobe item-id
+			// path below.
+			if (strlen(sep->arg[4]) >= 100) {
+				c->Message(Chat::White, "tierprobe lootroll: item id argument is too long");
+				return;
+			}
+			if (!EQ::ParseEnrollableItemId(sep->arg[4], item_id, id_error)) {
+				c->Message(Chat::White, "tierprobe lootroll: %s", id_error.c_str());
+				return;
+			}
+			tierprobe_lootroll(c, npc_type_id, item_id);
+			return;
+		}
+
 		if (sep->argnum > 3 || sep->argnum < 2) {
-			c->Message(Chat::White, "Usage: #summonitem tierprobe [normal|heroic|legendary|show|preview] [item id]");
+			c->Message(Chat::White, "Usage: #summonitem tierprobe [normal|heroic|legendary|show|preview] [item id] | tierprobe lootroll <npc type id> <item id>");
 			return;
 		}
 
@@ -681,7 +842,7 @@ void command_summonitem(Client *c, const Seperator *sep)
 			}
 		}
 
-		c->Message(Chat::White, "Usage: #summonitem tierprobe [normal|heroic|legendary|show|preview] [item id]");
+		c->Message(Chat::White, "Usage: #summonitem tierprobe [normal|heroic|legendary|show|preview] [item id] | tierprobe lootroll <npc type id> <item id>");
 		return;
 	}
 

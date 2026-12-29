@@ -15,6 +15,7 @@ SET(tests_headers
 	hextoi_32_64_test.h
 	ipc_mutex_test.h
 	item_tier_fixture.h
+	item_tier_loot_test.h
 	item_tier_test.h
 	memory_mapped_file_test.h
 	string_util_test.h

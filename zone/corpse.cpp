@@ -1220,10 +1220,13 @@ void Corpse::MakeLootRequestPackets(Client* client, const EQApplicationPacket* a
 						item = database.GetItem(item_data->item_id);
 						if(client && item && (item_data->quest == 0 || (item_data->quest == 1 && item->NoDrop != 0))) 
 						{
-							// HEROIC_PHASE2B: reconstruct tiered player corpse entries with
+							// HEROIC_PHASE2B/PHASE4: reconstruct tiered corpse entries with
 							// their stored tier so the loot window shows the same item
-							// pickup will place. Ordinary entries (tier 0/Normal, including
-							// all NPC loot) take the legacy creation path unchanged.
+							// pickup will place. Ordinary entries (tier 0/Normal) take the
+							// legacy creation path unchanged. Since Phase 4 an NPC corpse
+							// entry can carry a rolled tier (once, at corpse creation);
+							// the preview/pickup paths are shared and tier-aware for both
+							// corpse kinds.
 							EQ::ItemInstance* inst = nullptr;
 							if (item_data->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
 								std::string reconstruct_context = StringFormat("corpse %u equip slot %d loot preview", corpse_db_id, item_data->equip_slot);
@@ -1349,9 +1352,10 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 
 	if (item != 0) {
 		if (item_data){
-			// HEROIC_PHASE2B: player corpse entries carry their stored tier;
-			// ordinary entries (tier 0/Normal, including all NPC loot) take the
-			// legacy creation path unchanged.
+			// HEROIC_PHASE2B/PHASE4: corpse entries carry their stored tier
+			// (player corpses from Phase 2B; NPC corpses from the once-per-corpse
+			// Phase 4 roll); ordinary entries (tier 0/Normal) take the legacy
+			// creation path unchanged. Manual and auto pickup share this path.
 			if (item_data->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
 				std::string reconstruct_context = StringFormat("corpse %u equip slot %d loot pickup", corpse_db_id, item_data->equip_slot);
 				inst = database.ReconstructItem(item, item_data->charges, item_data->item_tier, reconstruct_context.c_str());
@@ -1592,13 +1596,15 @@ void Corpse::QueryLoot(Client* to) {
 				continue;
 			}
 
-			// HEROIC_PHASE2B: tiered player corpse entries use an instance-based
-			// link so the tiered name (and the tier-aware link response)
-			// survives the corpse listing. Ordinary entries (tier 0/Normal,
-			// including all NPC loot) keep the legacy loot-item link.
+			// HEROIC_PHASE2B/PHASE4: tiered corpse entries (player corpses since
+			// Phase 2B; NPC corpses since the Phase 4 roll) use an instance-based
+			// link so the tiered name (and the tier-aware link response) survives
+			// the corpse listing, including cross-zone. Ordinary entries
+			// (tier 0/Normal) keep the legacy loot-item link. No tier is ever
+			// derived from a client-provided name.
 			EQ::SayLinkEngine linker;
 			EQ::ItemInstance* link_inst = nullptr;
-			if (IsPlayerCorpse() && current_item->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
+			if (current_item->item_tier != static_cast<uint8>(EQ::ItemTier::Normal)) {
 				const EQ::ItemData* base_item = database.GetItem(current_item->item_id);
 				if (base_item) {
 					std::string reconstruct_context = StringFormat("corpse %u equip slot %d corpse-list link", corpse_db_id, current_item->equip_slot);

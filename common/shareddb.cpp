@@ -638,6 +638,62 @@ std::shared_ptr<const EQ::ItemTierCatalog> SharedDatabase::GetItemTierCatalog() 
 	return m_item_tier_catalog;
 }
 
+// HEROIC_PHASE4: bulk-load and publish the NPC loot tier rules. Must be called
+// after LoadItemTierCatalog: enabled rules are validated against the catalog's
+// enrollments. All SQL runs outside the shared-memory mutex. On failure nothing
+// is published (automatic rolls stay disabled for this process) and the caller
+// logs the returned error; an empty table is a successful load with no rules.
+bool SharedDatabase::LoadItemTierLootRules()
+{
+	std::vector<EQ::ItemTierLootRule> rule_rows;
+	std::string error;
+
+	if (!EQ::QueryItemTierLootRules(*this, rule_rows, error)) {
+		LogError("LoadItemTierLootRules: {}", error);
+		return false;
+	}
+
+	const auto catalog = GetItemTierCatalog();
+	if (!catalog) {
+		LogError("LoadItemTierLootRules: item tier catalog is not loaded; cannot validate rules");
+		return false;
+	}
+
+	std::unique_ptr<EQ::ItemTierLootRules> candidate;
+	if (!EQ::ItemTierLootRules::Build(rule_rows, *catalog, candidate, error)) {
+		LogError("LoadItemTierLootRules: invalid item tier loot rule configuration: {}", error);
+		return false;
+	}
+
+	std::shared_ptr<const EQ::ItemTierLootRules> published;
+	{
+		std::lock_guard<std::mutex> lock(m_item_tier_loot_rules_mutex);
+		m_item_tier_loot_rules = std::shared_ptr<const EQ::ItemTierLootRules>(std::move(candidate));
+		published = m_item_tier_loot_rules;
+	}
+
+	if (published->Empty()) {
+		LogInfo(
+			"Item tier loot rules loaded: no rules configured (empty table); automatic NPC loot tier rolls are disabled until rules are enabled. fingerprint={}",
+			published->Fingerprint()
+		);
+	} else {
+		LogInfo(
+			"Item tier loot rules loaded: rules={} active={} fingerprint={}",
+			published->Count(),
+			published->ActiveCount(),
+			published->Fingerprint()
+		);
+	}
+	return true;
+}
+
+std::shared_ptr<const EQ::ItemTierLootRules> SharedDatabase::GetItemTierLootRules() const
+{
+	std::lock_guard<std::mutex> lock(m_item_tier_loot_rules_mutex);
+	return m_item_tier_loot_rules;
+}
+
 void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_item_id) 
 {
 	EQ::FixedMemoryHashSet<EQ::ItemData> hash(reinterpret_cast<uint8*>(data), size, items, max_item_id);

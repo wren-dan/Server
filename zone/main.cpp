@@ -321,6 +321,14 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	// HEROIC_PHASE4: bulk-load the NPC loot tier rules on top of the catalog.
+	// Failure is NOT fatal: automatic tier rolls stay disabled for this process
+	// (loot behavior is otherwise unchanged); an empty table is the expected
+	// shipped default. Rule changes require a coordinated restart.
+	if(!database.LoadItemTierLootRules()) {
+		LogError("Loading item tier loot rules FAILED; automatic NPC loot tier rolls are disabled for this process.");
+	}
+
 	if(!database.LoadSpells(hotfix_name, &SPDAT_RECORDS, &spells)) {
 		LogError("Loading spells FAILED!");
 		return 1;

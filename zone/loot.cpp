@@ -118,7 +118,9 @@ void NPC::AddLootTable(uint32 loottable_id, bool is_global)
 			}
 
 			if (probability != 0.0 && (probability == 100.0 || drop_chance <= probability)) {
-				AddLootDropTable(lte.lootdrop_id, drop_limit, minimum_drop);
+				// HEROIC_PHASE4: only ordinary, non-global loot-table selection is
+				// eligible for automatic tier rolls; global loot keeps no provenance.
+				AddLootDropTable(lte.lootdrop_id, drop_limit, minimum_drop, !is_global);
 			}
 
 			++multiplier_count;
@@ -133,7 +135,7 @@ void NPC::AddLootTable(uint32 loottable_id, bool is_global)
 	);
 }
 
-void NPC::AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop)
+void NPC::AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop, bool from_loot_table)
 {
 	const auto l = zone->GetLootdrop(lootdrop_id);
 	const auto le = zone->GetLootdropEntries(lootdrop_id);
@@ -168,7 +170,7 @@ void NPC::AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop)
 					bool force_equip = e.equip_item == 2 ? true : false;
 					loot_drop_entry = e;
 					loot_drop_entry.item_charges = charges;
-					AddLootDrop(database_item, loot_drop_entry, equipitem, false, false, false, force_equip);
+					AddLootDrop(database_item, loot_drop_entry, equipitem, false, false, false, force_equip, from_loot_table);
 				}
 			}
 		}
@@ -244,7 +246,7 @@ void NPC::AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop)
 						bool force_equip = e.equip_item == 2 ? true : false;
 						loot_drop_entry = e;
 						loot_drop_entry.item_charges = charges;
-						AddLootDrop(db_item, loot_drop_entry, equipitem, false, false, false, force_equip);
+						AddLootDrop(db_item, loot_drop_entry, equipitem, false, false, false, force_equip, from_loot_table);
 						drops++;
 
 						uint8 multiplier = e.multiplier;
@@ -255,7 +257,7 @@ void NPC::AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop)
 							if (c_roll <= e.chance) {
 								bool equipitem = e.equip_item > 0 ? true : false;
 								bool force_equip = e.equip_item == 2;
-								AddLootDrop(db_item, loot_drop_entry, equipitem, false, false, false, force_equip);
+								AddLootDrop(db_item, loot_drop_entry, equipitem, false, false, false, force_equip, from_loot_table);
 							}
 						}
 						break;
@@ -279,7 +281,8 @@ void NPC::AddLootDrop(
 	bool wearchange, 
 	bool quest, 
 	bool pet, 
-	bool force_equip) 
+	bool force_equip,
+	bool from_loot_table)
 {
 	if (!item2) {
 		return;
@@ -333,6 +336,10 @@ void NPC::AddLootDrop(
 	item->equip_slot = EQ::invslot::slotGeneral1; //Set default slot to general inventory. NPCs can have multiple items in the same slot.
 	item->pet = pet;
 	item->forced = false;
+	// HEROIC_PHASE4: provenance is set only for ordinary, non-global loot-table
+	// selection (AddLootTable is_global = false, all branches and multiplier
+	// copies). Every other producer reaches AddLootDrop with the default false.
+	item->from_loot_table = from_loot_table ? 1 : 0;
 
 	// unsure if required to equip, YOLO for now
 	if (item2->ItemType == EQ::item::ItemTypeBow) {
@@ -1057,6 +1064,10 @@ bool NPC::MoveItemToGeneralInventory(LootItem* weapon)
 	bool quest = weapon->quest;
 	uint8 min_level = weapon->min_level;
 	uint8 max_level = weapon->max_level;
+	// HEROIC_PHASE4: preserve ordinary loot-table provenance when an equipped
+	// entry is displaced into general inventory (the rebuild must stay eligible
+	// for the once-per-corpse tier roll).
+	bool from_loot_table = weapon->from_loot_table != 0;
 
 	const EQ::ItemData* item = database.GetItem(weaponid);
 
@@ -1064,7 +1075,7 @@ bool NPC::MoveItemToGeneralInventory(LootItem* weapon)
 		RemoveItem(weapon);
 
 		LogLootDetail("[{}] is moving [{}] in slot [{}] to general inventory. quantity: [{}]", GetCleanName(), weaponid, slot, charges);
-		AddLootDrop(item, l, false, false, quest, pet);
+		AddLootDrop(item, l, false, false, quest, pet, false, from_loot_table);
 
 		return true;
 	}
@@ -1143,6 +1154,65 @@ void NPC::CheckMinMaxLevel(Mob *killer)
 	if (UpdateActiveLight()) {
 		SendAppearancePacket(AppearanceType::Light, GetActiveLightType());
 	}
+}
+
+// HEROIC_PHASE4: roll the equipment tier once for every eligible, explicitly
+// configured loot-table entry. Called from NPC::CreateCorpse after level
+// filtering and pet/owner checks, before m_loot_items transfers to the Corpse.
+// Ineligible entries (quest, pet, non-table provenance, already tiered, no
+// enabled rule for the exact pair) are skipped without drawing; the result --
+// including Normal -- is assigned exactly once per entry by the shared roll
+// loop (common/item_tier_loot.cpp). No rules loaded (the shipped default) or
+// no catalog means no rolls at all.
+//
+// Player-owned (including charmed), summoned, swarm/Zomm and orphaned pets
+// are excluded entirely: their loot stays Normal even when it came from an
+// ordinary loot table. The gate uses the spawn-time states that survive owner
+// loss (IsTempPet/IsZomm are never cleared; petOrphan is set when the owner
+// dies and owner/summonerid are cleared), not owner/summoner presence alone.
+void NPC::RollItemTierLootTiers()
+{
+	if (!EQ::NpcLootTierRollAllowed(
+		IsPet(),
+		IsSummonedClientPet(),
+		IsTempPet() || IsZomm(),
+		GetPetType() == petOrphan)) {
+		return;
+	}
+
+	const auto rules = database.GetItemTierLootRules();
+	if (!rules) {
+		return;
+	}
+
+	const auto catalog = database.GetItemTierCatalog();
+	if (!catalog) {
+		return;
+	}
+
+	EQ::ItemTierLootRollReporter report = [](const EQ::ItemTierLootRollLog& log) {
+		LogLootDetail(
+			"Heroic loot roll: NPC type [{}] item [{}] rule heroic_bp [{}] legendary_bp [{}] draw [{}] result [{}] heroic grants [{}] legendary grants [{}] suppressed [{}]",
+			log.npc_type_id,
+			log.item_id,
+			log.heroic_bp,
+			log.legendary_bp,
+			log.has_draw ? log.draw : UINT32_MAX,
+			static_cast<unsigned>(log.result),
+			log.heroic_grants_disabled ? "disabled" : "allowed",
+			log.legendary_grants_disabled ? "disabled" : "allowed",
+			log.suppressed ? "yes" : "no"
+		);
+	};
+
+	EQ::RollNpcLootItemTiers(
+		m_loot_items,
+		GetNPCTypeID(),
+		rules.get(),
+		catalog.get(),
+		[this]() -> uint32 { return static_cast<uint32>(zone->random.Int(0, 9999)); },
+		&report
+	);
 }
 
 void NPC::ClearLootItems()
