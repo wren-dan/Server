@@ -886,27 +886,6 @@ namespace Mac {
 			mac_pop_item->common.Stackable = item->Stackable_; 
 			}
 
-			// HEROIC_PHASE1 diagnostic (temporary): log outgoing item 5500 only,
-			// after the common fields are populated. Remove before any public
-			// deployment. Requires the EQMac log category to be enabled.
-			// mode = MacItem conversion mode; pkttype = the actual server-side item
-			// packet type supplied by the encoder (-1 when the caller has none).
-			if (item->ID == 5500) {
-				char bounded_name[65];
-				std::snprintf(bounded_name, sizeof(bounded_name), "%.64s", item->Name);
-				LogEQMac(
-					"Tierprobe outgoing item: slot={} mode={} pkttype={} id={} refnum={} name='{}' damage={} delay={}",
-					slot_id_in,
-					type,
-					pkt_type,
-					mac_pop_item->ID,
-					mac_pop_item->inv_refnum,
-					bounded_name,
-					mac_pop_item->common.Damage,
-					mac_pop_item->common.Delay
-				);
-			}
-
 			//FocusEffect and BardEffect is already handled above. Now figure out click, scroll, proc, and worn.
 
 			if(item->Click.Effect > 0)

@@ -44,6 +44,8 @@
 
 #include "cppunit/cpptest.h"
 
+#include "item_tier_fixture.h"
+
 #include "../common/item_instance.h"
 #include "../common/item_tier.h"
 #include "../common/loot.h"
@@ -51,6 +53,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <type_traits>
 
 class CorpseTierTest : public Test::Suite {
@@ -75,27 +79,28 @@ public:
 private:
 	// Same stand-in as ItemTierTest::MakeBaseItem: the live shared-memory
 	// definition of item 5500 (name "Short Sword of the Ykesha", damage 8,
-	// delay 24).
+	// delay 24). Shared fixture (tests/item_tier_fixture.h).
 	static EQ::ItemData MakeBaseItem()
 	{
-		EQ::ItemData item{};
-		item.ID = 5500;
-		std::snprintf(item.Name, sizeof(item.Name), "%s", "Short Sword of the Ykesha");
-		item.Damage = 8;
-		item.Delay = 24;
-		item.ItemClass = EQ::item::ItemClassCommon;
-		item.ItemType = EQ::item::ItemType1HSlash;
-		item.MaxCharges = -1;
-		return item;
+		return ItemTierFixture::MakeSwordBase();
+	}
+
+	// The seeded fixture catalog, built through the production Build.
+	// ReconstructMirror consults it exactly like the runtime catalog.
+	static const EQ::ItemTierCatalog& FixtureCatalog()
+	{
+		static const std::unique_ptr<EQ::ItemTierCatalog> catalog = ItemTierFixture::MakeSeedCatalogChecked();
+		return *catalog;
 	}
 
 	// Mirror of the SharedDatabase::ReconstructItem decision branches, built
-	// from the same primitives (base-definition copy + ApplyItemTier + tier
+	// from the same primitives as production: the catalog's HasDefinition
+	// gate plus the production EvaluateItemTier (base-definition copy + tier
 	// byte on the instance). Returns nullptr only when the item definition is
 	// null, exactly like the shared helper — that is the "refuse a partial
 	// bag" signal for PutLootInInventory. The DB-backed function itself is
 	// covered by the manual acceptance tests.
-	static EQ::ItemInstance* ReconstructMirror(const EQ::ItemData* item, int8 charges, uint8 stored_tier)
+	static EQ::ItemInstance* ReconstructMirror(const EQ::ItemData* item, int8 charges, uint8 stored_tier, const EQ::ItemTierCatalog& catalog)
 	{
 		if (!item) {
 			return nullptr;
@@ -103,12 +108,13 @@ private:
 		if (stored_tier == static_cast<uint8>(EQ::ItemTier::Normal)) {
 			return new EQ::ItemInstance(item, charges, static_cast<uint8>(EQ::ItemTier::Normal));
 		}
-		const auto tier = static_cast<EQ::ItemTier>(stored_tier);
-		if (EQ::FindItemTierDefinition(item->ID, tier)) {
-			// Same as CreateTieredItem: copy the base by value and apply the
-			// tier override to the copy only.
-			EQ::ItemData variant = *item;
-			if (EQ::ApplyItemTier(variant, tier)) {
+		if (catalog.HasDefinition(item->ID, stored_tier)) {
+			// Same as CreateTieredItem: evaluate from the pristine base
+			// definition into a fresh copy (production evaluator), so the
+			// base is never modified and stats never accumulate.
+			EQ::ItemData variant;
+			std::string error;
+			if (EQ::EvaluateItemTier(catalog, *item, stored_tier, variant, error)) {
 				return new EQ::ItemInstance(&variant, charges, stored_tier);
 			}
 		}
@@ -234,7 +240,7 @@ private:
 		const EQ::ItemData base = MakeBaseItem();
 		const uint8 expected_damage[3] = { 8, 10, 12 };
 		for (int i = 0; i < 3; i++) {
-			EQ::ItemInstance* inst = ReconstructMirror(&base, 1, restored[i].item_tier);
+			EQ::ItemInstance* inst = ReconstructMirror(&base, 1, restored[i].item_tier, FixtureCatalog());
 			TEST_ASSERT(inst != nullptr);
 			if (inst) {
 				TEST_ASSERT(inst->GetItem()->Damage == expected_damage[i]);
@@ -252,9 +258,9 @@ private:
 		const EQ::ItemData base = MakeBaseItem();
 
 		for (uint8 unknown : { static_cast<uint8>(3), static_cast<uint8>(255) }) {
-			TEST_ASSERT(EQ::FindItemTierDefinition(5500, static_cast<EQ::ItemTier>(unknown)) == nullptr);
+			TEST_ASSERT(!FixtureCatalog().HasDefinition(5500, unknown));
 
-			EQ::ItemInstance* inst = ReconstructMirror(&base, 1, unknown);
+			EQ::ItemInstance* inst = ReconstructMirror(&base, 1, unknown, FixtureCatalog());
 			TEST_ASSERT(inst != nullptr);
 			if (inst) {
 				// Base stats, not tiered stats.
@@ -267,7 +273,7 @@ private:
 		}
 
 		// Known tiers still resolve to tiered variants through the mirror.
-		EQ::ItemInstance* heroic = ReconstructMirror(&base, 1, static_cast<uint8>(EQ::ItemTier::Heroic));
+		EQ::ItemInstance* heroic = ReconstructMirror(&base, 1, static_cast<uint8>(EQ::ItemTier::Heroic), FixtureCatalog());
 		TEST_ASSERT(heroic != nullptr);
 		if (heroic) {
 			TEST_ASSERT(heroic->GetItem()->Damage == 10);
@@ -297,7 +303,7 @@ private:
 			memcpy(buffer, &entry, sizeof(LootItem));
 			LootItem* restored = reinterpret_cast<LootItem*>(buffer);
 
-			EQ::ItemInstance* inst = ReconstructMirror(&base, restored->charges, restored->item_tier);
+			EQ::ItemInstance* inst = ReconstructMirror(&base, restored->charges, restored->item_tier, FixtureCatalog());
 			TEST_ASSERT(inst != nullptr);
 			if (inst) {
 				// Heroic 5500 must always be damage 10 regardless of cycle.
@@ -357,7 +363,7 @@ private:
 
 		// The bag reconstructs through the legacy Normal path; each child
 		// reconstructs with its own tier (same item id, different tiers).
-		EQ::ItemInstance* bag = ReconstructMirror(&bag_data, 0, restored[0].item_tier);
+		EQ::ItemInstance* bag = ReconstructMirror(&bag_data, 0, restored[0].item_tier, FixtureCatalog());
 		TEST_ASSERT(bag != nullptr);
 		if (bag) {
 			TEST_ASSERT(bag->GetItemTier() == 0);
@@ -365,11 +371,12 @@ private:
 		}
 
 		const EQ::ItemData sword_base = MakeBaseItem();
-		EQ::ItemData legendary_data = sword_base;
-		TEST_ASSERT(EQ::ApplyItemTier(legendary_data, EQ::ItemTier::Legendary));
+		EQ::ItemData legendary_data;
+		std::string legendary_error;
+		TEST_ASSERT(EQ::EvaluateItemTier(FixtureCatalog(), sword_base, static_cast<uint8>(EQ::ItemTier::Legendary), legendary_data, legendary_error));
 
-		EQ::ItemInstance* child_a_inst = ReconstructMirror(&sword_base, restored[1].charges, restored[1].item_tier);
-		EQ::ItemInstance* child_b_inst = ReconstructMirror(&sword_base, restored[2].charges, restored[2].item_tier);
+		EQ::ItemInstance* child_a_inst = ReconstructMirror(&sword_base, restored[1].charges, restored[1].item_tier, FixtureCatalog());
+		EQ::ItemInstance* child_b_inst = ReconstructMirror(&sword_base, restored[2].charges, restored[2].item_tier, FixtureCatalog());
 		TEST_ASSERT(child_a_inst != nullptr && child_b_inst != nullptr);
 		if (child_a_inst && child_b_inst) {
 			TEST_ASSERT(child_a_inst->GetItem()->Damage == 12);
@@ -409,7 +416,7 @@ private:
 		const EQ::ItemData base = MakeBaseItem();
 
 		// Known-tier child: tiered stats.
-		EQ::ItemInstance* known = ReconstructMirror(&base, 1, static_cast<uint8>(EQ::ItemTier::Legendary));
+		EQ::ItemInstance* known = ReconstructMirror(&base, 1, static_cast<uint8>(EQ::ItemTier::Legendary), FixtureCatalog());
 		TEST_ASSERT(known != nullptr);
 		if (known) {
 			TEST_ASSERT(known->GetItem()->Damage == 12);
@@ -418,7 +425,7 @@ private:
 
 		// Unknown-tier child: still reconstructs (base stats + verbatim tier),
 		// so it must NOT trigger the partial-bag abort.
-		EQ::ItemInstance* unknown = ReconstructMirror(&base, 1, static_cast<uint8>(255));
+		EQ::ItemInstance* unknown = ReconstructMirror(&base, 1, static_cast<uint8>(255), FixtureCatalog());
 		TEST_ASSERT(unknown != nullptr);
 		if (unknown) {
 			TEST_ASSERT(unknown->GetItem()->Damage == 8);
@@ -429,7 +436,7 @@ private:
 		// Missing child definition: the only abort condition. The mirror
 		// returns nullptr, which PutLootInInventory turns into "refuse the
 		// whole bag, insert nothing".
-		TEST_ASSERT(ReconstructMirror(nullptr, 1, static_cast<uint8>(EQ::ItemTier::Heroic)) == nullptr);
+		TEST_ASSERT(ReconstructMirror(nullptr, 1, static_cast<uint8>(EQ::ItemTier::Heroic), FixtureCatalog()) == nullptr);
 	}
 
 	void StackableTierPreservationTest()
@@ -445,7 +452,7 @@ private:
 		const int8 charges = 7;
 		for (uint8 tier : { static_cast<uint8>(0), static_cast<uint8>(1),
 				static_cast<uint8>(2), static_cast<uint8>(255) }) {
-			EQ::ItemInstance* inst = ReconstructMirror(&stackable_base, charges, tier);
+			EQ::ItemInstance* inst = ReconstructMirror(&stackable_base, charges, tier, FixtureCatalog());
 			TEST_ASSERT(inst != nullptr);
 			if (inst) {
 				TEST_ASSERT(inst->IsStackable());

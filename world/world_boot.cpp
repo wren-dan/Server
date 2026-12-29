@@ -234,6 +234,14 @@ bool WorldBoot::DatabaseLoadRoutines(int argc, char** argv)
 		LogError("Error: Could not load item data. But ignoring");
 	}
 
+	// HEROIC_PHASE3: the tier catalog is built on top of the base items;
+	// fail startup visibly when the configuration is missing or invalid.
+	LogInfo("Loading item tier configuration");
+	if (!database.LoadItemTierCatalog()) {
+		LogError("Error: Could not load item tier configuration; refusing to start.");
+		return false;
+	}
+
 	guild_mgr.LoadGuilds();
 
 	//rules:

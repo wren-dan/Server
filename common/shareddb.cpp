@@ -321,10 +321,13 @@ EQ::ItemInstance* SharedDatabase::ReconstructItem(
 		return CreateBaseItem(item, charges);
 	}
 
-	// Any uint8 value is a valid ItemTier (fixed underlying type); the lookup
-	// below simply fails for values without a definition.
+	// Any uint8 value is a valid ItemTier (fixed underlying type); the catalog
+	// lookup below simply fails for values without a definition. Grant flags
+	// are deliberately not consulted here: disabling new grants must never
+	// degrade reconstruction of already-stored copies.
 	const auto tier = static_cast<EQ::ItemTier>(stored_tier);
-	if (EQ::FindItemTierDefinition(item->ID, tier)) {
+	const auto catalog = GetItemTierCatalog();
+	if (catalog && catalog->HasDefinition(item->ID, stored_tier)) {
 		EQ::ItemInstance* inst = CreateTieredItem(item, tier, charges);
 		if (inst) {
 			return inst;
@@ -547,15 +550,28 @@ void SharedDatabase::GetItemsCount(int32 &item_count, uint32 &max_id)
 
 bool SharedDatabase::LoadItems(const std::string &prefix)
 {
-	items_mmf.reset(nullptr);
-
 	try {
 		auto Config = EQEmuConfig::get();
 		EQ::IPCMutex mutex("items");
 		mutex.Lock();
 		std::string file_name = fmt::format("{}/{}{}", PathManager::Instance()->GetSharedMemoryPath(), prefix, std::string("items"));
-		items_mmf = std::unique_ptr<EQ::MemoryMappedFile>(new EQ::MemoryMappedFile(file_name));
-		items_hash = std::unique_ptr<EQ::FixedMemoryHashSet<EQ::ItemData>>(new EQ::FixedMemoryHashSet<EQ::ItemData>(reinterpret_cast<uint8*>(items_mmf->Get()), items_mmf->Size()));
+
+		// HEROIC_PHASE3: build and validate the new mapping fully before
+		// replacing the live one. The previous behaviour unmapped the old
+		// file first, so a failed load left items_hash pointing into
+		// unmapped memory -- every lookup, including the item tier catalog
+		// enrollment validation, would then dereference it. On failure the
+		// previous mapping now stays intact.
+		auto new_mmf = std::unique_ptr<EQ::MemoryMappedFile>(new EQ::MemoryMappedFile(file_name));
+		auto new_hash = std::unique_ptr<EQ::FixedMemoryHashSet<EQ::ItemData>>(
+			new EQ::FixedMemoryHashSet<EQ::ItemData>(reinterpret_cast<uint8*>(new_mmf->Get()), new_mmf->Size()));
+
+		// Publish the new hash first (it points into the new, fully mapped
+		// file), then take ownership of the new mapping. The old mapping is
+		// released only after the new hash is live, so lookups never see a
+		// hash pointing into unmapped memory.
+		items_hash = std::move(new_hash);
+		items_mmf = std::move(new_mmf);
 		mutex.Unlock();
 
 	} catch(std::exception& ex) {
@@ -564,6 +580,62 @@ bool SharedDatabase::LoadItems(const std::string &prefix)
 	}
 
 	return true;
+}
+
+// HEROIC_PHASE3: bulk-load and publish the database-driven item tier catalog.
+// Must be called after the base items are available (LoadItems): enrollment
+// validation resolves base definitions through the shared items mapping.
+// All SQL runs outside the items shared-memory mutex. The candidate catalog
+// is fully validated before it is published; on failure nothing is published
+// and a previously published catalog (if any) stays in place.
+bool SharedDatabase::LoadItemTierCatalog()
+{
+	std::vector<EQ::ItemTierRow> tier_rows;
+	std::vector<EQ::ItemTierEligibilityRow> eligibility_rows;
+	std::vector<EQ::ItemTierModifierRow> modifier_rows;
+	std::vector<EQ::ItemTierOverrideRow> override_rows;
+	std::string error;
+
+	if (!EQ::QueryItemTierConfig(*this, tier_rows, eligibility_rows, modifier_rows, override_rows, error)) {
+		LogError("LoadItemTierCatalog: {}", error);
+		return false;
+	}
+
+	std::unique_ptr<EQ::ItemTierCatalog> candidate;
+	if (!EQ::ItemTierCatalog::Build(
+			tier_rows,
+			eligibility_rows,
+			modifier_rows,
+			override_rows,
+			[this](uint32 item_id) { return GetItem(item_id); },
+			candidate,
+			error)) {
+		LogError("LoadItemTierCatalog: invalid item tier configuration: {}", error);
+		return false;
+	}
+
+	std::shared_ptr<const EQ::ItemTierCatalog> published;
+	{
+		std::lock_guard<std::mutex> lock(m_item_tier_catalog_mutex);
+		m_item_tier_catalog = std::shared_ptr<const EQ::ItemTierCatalog>(std::move(candidate));
+		published = m_item_tier_catalog;
+	}
+
+	LogInfo(
+		"Item tier catalog loaded: tiers={} eligible={} modifiers={} overrides={} fingerprint={}",
+		tier_rows.size(),
+		eligibility_rows.size(),
+		modifier_rows.size(),
+		override_rows.size(),
+		published->Fingerprint()
+	);
+	return true;
+}
+
+std::shared_ptr<const EQ::ItemTierCatalog> SharedDatabase::GetItemTierCatalog() const
+{
+	std::lock_guard<std::mutex> lock(m_item_tier_catalog_mutex);
+	return m_item_tier_catalog;
 }
 
 void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_item_id) 
@@ -917,9 +989,10 @@ EQ::ItemInstance* SharedDatabase::CreateBaseItem(const EQ::ItemData* item, int8 
 	return inst;
 }
 
-// HEROIC_PHASE2A: canonical tiered-item creation. See common/shareddb.h and
-// common/item_tier.h. The single authoritative implementation used by GM
-// tierprobe creation, inventory reconstruction and tier-aware item links.
+// HEROIC_PHASE2A (generalized in HEROIC_PHASE3): canonical tiered-item
+// creation. See common/shareddb.h and common/item_tier.h. The single
+// authoritative implementation used by GM tierprobe creation, inventory
+// reconstruction and tier-aware item links.
 EQ::ItemInstance* SharedDatabase::CreateTieredItem(const EQ::ItemData* item, EQ::ItemTier tier, int8 charges)
 {
 	if (!item) {
@@ -931,18 +1004,20 @@ EQ::ItemInstance* SharedDatabase::CreateTieredItem(const EQ::ItemData* item, EQ:
 		return CreateBaseItem(item, charges);
 	}
 
-	if (!EQ::FindItemTierDefinition(item->ID, tier)) {
-		LogError("CreateTieredItem: no tier definition for item [{}] tier [{}]", item->ID, static_cast<unsigned>(static_cast<uint8>(tier)));
+	const auto catalog = GetItemTierCatalog();
+	if (!catalog) {
+		LogError("CreateTieredItem: item tier catalog not loaded; cannot create item [{}] tier [{}]", item->ID, static_cast<unsigned>(static_cast<uint8>(tier)));
 		return nullptr;
 	}
 
-	// Always start from the shared-memory base definition: copy by value and
-	// override only Name and Damage (Delay and everything else are inherited).
-	// The shared definition itself is never modified, so repeated zoning,
+	// Always start from the shared-memory base definition: evaluate into a
+	// fresh copy (generated name, deterministic scaling, overrides). The
+	// shared definition itself is never modified, so repeated zoning,
 	// relogging or restarts can never accumulate additional bonuses.
-	EQ::ItemData variant = *item;
-	if (!EQ::ApplyItemTier(variant, tier)) {
-		LogError("CreateTieredItem: failed to apply tier [{}] to item [{}] (name does not fit?)", static_cast<unsigned>(static_cast<uint8>(tier)), item->ID);
+	EQ::ItemData variant;
+	std::string error;
+	if (!EQ::EvaluateItemTier(*catalog, *item, static_cast<uint8>(tier), variant, error)) {
+		LogError("CreateTieredItem: item [{}] tier [{}] evaluation failed: {}", item->ID, static_cast<unsigned>(static_cast<uint8>(tier)), error);
 		return nullptr;
 	}
 

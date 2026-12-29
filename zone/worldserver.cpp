@@ -1875,6 +1875,13 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet& p)
 			LogInfo("Loading items");
 			if(!database.LoadItems(hotfix_name)) {
 				LogError("Loading items FAILED!");
+				// HEROIC_PHASE3: do not reload the tier catalog against a
+				// broken item mapping -- enrollment validation resolves base
+				// definitions through it. The previously published catalog
+				// stays in place; a coordinated restart is required.
+				LogError("Item tier configuration NOT reloaded (item mapping failed); a coordinated restart is required.");
+			} else if(!database.LoadItemTierCatalog()) {
+				LogError("Loading item tier configuration FAILED! Keeping the previous catalog; a coordinated restart is required.");
 			}
 
 			LogInfo("Loading spells");

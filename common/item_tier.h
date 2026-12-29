@@ -1,158 +1,261 @@
-/*	EQMacEmu: Everquest Server Emulator
-	Copyright (C) 2026 EQMacEmu Development Team
-
-	This program is free software; you can redistribute it and/or modify
-	it under the terms of the GNU General Public License as published by
-	the Free Software Foundation; version 2 of the License.
-
-	This program is distributed in the hope that it will be useful,
-	but WITHOUT ANY WARRANTY except by those people which sell it, which
-	are required to give you total support for your newly bought product;
-	without even the implied warranty of MERCHANTABILITY or FITNESS FOR
-	A PARTICULAR PURPOSE. See the GNU General Public License for more details.
-
-	You should have received a copy of the GNU General Public License
-	along with this program; if not, write to the Free Software
-	Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
-*/
-
-// ---------------------------------------------------------------------------
-// HEROIC_PHASE2A: persistent item tiers.
-//
-// Single authoritative tier table and lookup helpers shared by:
-//   * inventory reconstruction (common/shareddb.cpp GetInventory paths),
-//   * tiered item creation (SharedDatabase::CreateTieredItem),
-//   * the tierprobe GM diagnostics (zone/tierprobe.h),
-//   * tier-aware item link inspection (zone/client_packet.cpp).
-//
-// Scope rules (Phase 2A):
-//   * Only item 5500 (Short Sword of the Ykesha) has tier definitions.
-//   * Only Name and Damage are overridden per tier; every other field of the
-//     base ItemData (including Delay) is copied from the live definition.
-//   * The base ItemData is never modified: tier application always works on
-//     a by-value copy, so repeated reconstruction can never accumulate
-//     bonuses and shared memory / the items table stay untouched.
-//   * No persistence here: the stored tier lives in
-//     character_inventory.item_tier (see the Phase 2A SQL migration).
-// ---------------------------------------------------------------------------
-
-#ifndef COMMON_ITEM_TIER_H
-#define COMMON_ITEM_TIER_H
+#ifndef ITEM_TIER_H
+#define ITEM_TIER_H
 
 #include "item_data.h"
 
-#include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// HEROIC_PHASE3: the item tier system is database-driven. This header is the
+// single source of tier definitions at runtime; the SQL tables
+// (item_tiers, item_tier_eligibility, item_tier_modifiers, item_tier_overrides)
+// are loaded in bulk into an immutable catalog after the base items are
+// available. Item ID + raw tier byte remain the persistent identity; nothing
+// calculated is ever persisted.
+
+class Database;
 
 namespace EQ {
 
-	// Item tiers. Persisted as a small unsigned integer in
-	// character_inventory.item_tier. Only the values below are supported;
-	// unrecognized stored values are logged and preserved verbatim (never
-	// silently normalized to Normal) by the inventory load path.
-	enum class ItemTier : uint8 {
-		Normal    = 0,
-		Heroic    = 1,
-		Legendary = 2,
-	};
+enum class ItemTier : uint8 {
+	Normal    = 0,
+	Heroic    = 1,
+	Legendary = 2,
+};
 
-	// Per-tier overrides applied on top of the live base definition, keyed by
-	// (item_id, tier). Damage values match the Phase 1/1.5 tierprobe
-	// experiment: 8 / 10 / 12. Delay is intentionally not part of the table:
-	// it is copied from the base definition (24 for item 5500 at every tier).
-	struct ItemTierDefinition {
-		uint32		item_id;
-		ItemTier	tier;
-		const char *name;
-		uint8		damage;
-	};
+// ---------------------------------------------------------------------------
+// Fixed stat map. Names are matched case-sensitively against
+// item_tier_modifiers.stat / item_tier_overrides.stat. The map is fixed by
+// design: adding a stat is a code change plus a migration review, not just a
+// new SQL row.
+// ---------------------------------------------------------------------------
 
-	// HEROIC_PHASE2A: the only tiered item. Extend this table (and the
-	// character_inventory.item_tier handling) for additional items later;
-	// generalized equipment scaling is deliberately not implemented yet.
-	inline constexpr ItemTierDefinition item_tier_definitions[] = {
-		{ 5500, ItemTier::Normal,    "Short Sword of the Ykesha",            8 },
-		{ 5500, ItemTier::Heroic,    "Heroic Short Sword of the Ykesha",     10 },
-		{ 5500, ItemTier::Legendary, "Legendary Short Sword of the Ykesha",  12 },
-	};
+enum class ItemTierStat : uint8 {
+	Damage = 0,
+	AC,
+	HP,
+	Mana,
+	AStr,
+	ASta,
+	AAgi,
+	ADex,
+	ACha,
+	AInt,
+	AWis,
+	MR,
+	FR,
+	CR,
+	DR,
+	PR,
+};
 
-	inline constexpr size_t item_tier_definition_count =
-		sizeof(item_tier_definitions) / sizeof(item_tier_definitions[0]);
+constexpr size_t ItemTierStatCount = 16;
 
-	// Exact lookup by item id and tier. Returns nullptr when the item/tier
-	// combination has no definition.
-	inline const ItemTierDefinition *FindItemTierDefinition(uint32 item_id, ItemTier tier)
-	{
-		for (size_t i = 0; i < item_tier_definition_count; ++i) {
-			const ItemTierDefinition &def = item_tier_definitions[i];
-			if (def.item_id == item_id && def.tier == tier) {
-				return &def;
-			}
-		}
-		return nullptr;
-	}
+// True when name is an exact (case-sensitive) configured stat name.
+bool ParseItemTierStat(const std::string& name, ItemTierStat& out);
 
-	// Display name for an item/tier pair, or nullptr when no definition
-	// exists. Callers that print this must handle the null case.
-	inline const char *ItemTierName(uint32 item_id, ItemTier tier)
-	{
-		const ItemTierDefinition *def = FindItemTierDefinition(item_id, tier);
-		return def ? def->name : nullptr;
-	}
+// Parses a GM-supplied item ID: must be a complete positive decimal integer
+// within the enrollable range (1..32767). Rejects signs, decimal points,
+// empty input and any value that would wrap when narrowed to uint32 (for
+// example 4294971605 == 2^32 + 4309). Strings::ToUnsignedInt would silently
+// narrow such a token to a different, valid item ID; callers must validate
+// the full token before any narrowing.
+bool ParseEnrollableItemId(const std::string& text, uint32& out, std::string& error);
 
-	// Exact, full-length match of a bounded, possibly non-NUL-terminated name
-	// against the tier names defined for an item. The name is compared with an
-	// explicit length, so it is never read past name_len and NUL termination
-	// is not assumed. Returns the matching definition or nullptr.
+// Canonical name of a stat (for diagnostics).
+const char* ItemTierStatName(ItemTierStat stat);
+
+struct ItemTierStatLimits {
+	int64 minimum;
+	int64 maximum;
+};
+
+// Typed range of the stat's ItemData field:
+//   Damage (uint8): [1, 255] -- must stay positive on weapons
+//   int8 stats (AStr..PR): [-128, 127]
+//   int16 stats (AC, HP, Mana): [-32768, 32767]
+ItemTierStatLimits ItemTierStatLimitsFor(ItemTierStat stat);
+
+// Typed read of a stat's current value from an ItemData (diagnostics helper
+// used by GM previews and tests).
+int64 ReadItemTierStatValue(const ItemData& item, ItemTierStat stat);
+
+// ---------------------------------------------------------------------------
+// Raw configuration rows (mirror the SQL tables 1:1).
+// ---------------------------------------------------------------------------
+
+struct ItemTierRow {
+	uint8 tier_id;            // only 1 (Heroic) and 2 (Legendary) supported
+	std::string name_prefix;  // generated display name = "<prefix> <base name>"
+	bool allow_new_grants;    // gates NEW grants when combined with item flag
+};
+
+struct ItemTierEligibilityRow {
+	uint32 item_id;           // base item id (1..32767)
+	std::string template_group;
+	bool allow_new_grants;    // gates NEW grants when combined with tier flag
+};
+
+struct ItemTierModifierRow {
+	std::string template_group;
+	uint8 tier_id;
+	std::string stat;         // validated against the fixed stat map
+	int32 multiplier_bp;      // basis points; 10000 = unchanged; < 0 rejected
+};
+
+struct ItemTierOverrideRow {
+	uint32 item_id;           // must be enrolled
+	uint8 tier_id;
+	std::string stat;         // validated against the fixed stat map
+	int32 final_value;        // exact signed final value, applied after scaling
+};
+
+// Base definition lookup used during validation (the shared-memory items
+// mapping). Must stay valid for the lifetime of the Build call.
+using ItemTierItemLookup = std::function<const ItemData*(uint32 item_id)>;
+
+// ---------------------------------------------------------------------------
+// Resolved catalog. Immutable once built; all strings owned; never points
+// into the items mapping. Indexed by item id (entries) and by tier/group
+// (group modifiers), so lookups never scan and no SQL runs per item.
+// ---------------------------------------------------------------------------
+
+class ItemTierCatalog {
+public:
+	ItemTierCatalog() = default;
+
+	// Build and fully validate a candidate catalog. On success *out owns the
+	// catalog and true is returned. On any invalid configuration false is
+	// returned, *error names the offending key, and *out is left untouched --
+	// a partial or invalid catalog is never published.
 	//
-	// NOTE: this is a display/inspection aid only (item links, diagnostics).
-	// A client-provided name must never authorize an inventory upgrade.
-	inline const ItemTierDefinition *FindItemTierByName(uint32 item_id, const char *name, size_t name_len)
-	{
-		if (!name) {
-			return nullptr;
-		}
-		for (size_t i = 0; i < item_tier_definition_count; ++i) {
-			const ItemTierDefinition &def = item_tier_definitions[i];
-			if (def.item_id != item_id) {
-				continue;
-			}
-			const char *expected = def.name;
-			const size_t expected_len = std::strlen(expected);
-			if (name_len == expected_len && std::memcmp(name, expected, expected_len) == 0) {
-				return &def;
-			}
-		}
-		return nullptr;
-	}
+	// Rejected at build time (fail fast, no silent fallback):
+	//   - unsupported tier ids (anything other than 1/2), duplicate tiers
+	//   - overrides for unenrolled items, unknown stat names
+	//   - negative multipliers, out-of-range values, incompatible field/group
+	//     combinations (e.g. Damage on a non-weapon)
+	//   - ineligible items (non-common, consumable/stackable/charge items,
+	//     bad item type, no slots, missing base definition)
+	//   - bad group names, duplicate or ambiguous generated names
+	//   - values that overflow a field when scaled against actual base data
+	static bool Build(
+		const std::vector<ItemTierRow>& tiers,
+		const std::vector<ItemTierEligibilityRow>& eligibility,
+		const std::vector<ItemTierModifierRow>& modifiers,
+		const std::vector<ItemTierOverrideRow>& overrides,
+		const ItemTierItemLookup& lookup,
+		std::unique_ptr<ItemTierCatalog>& out,
+		std::string& error);
 
-	// Apply the tier overrides to a copy of the base definition. `variant`
-	// must already be a by-value copy of the base ItemData; the base itself
-	// is never touched. Only Name and Damage change; Delay and everything
-	// else are inherited from the base. Normal is a no-op (a Normal item is
-	// exactly the base definition). Returns false when the item/tier has no
-	// definition or the tier name does not fit in ItemData::Name.
-	inline bool ApplyItemTier(EQ::ItemData &variant, ItemTier tier)
-	{
-		if (tier == ItemTier::Normal) {
-			return true;
-		}
+	// True if item_id is enrolled and tier is defined for it. This is the
+	// reconstruction/inspection check -- grant flags are deliberately NOT
+	// consulted, so disabling new grants never degrades stored copies.
+	bool HasDefinition(uint32 item_id, uint8 tier) const;
 
-		const ItemTierDefinition *def = FindItemTierDefinition(variant.ID, tier);
-		if (!def) {
-			return false;
-		}
+	// True if a NEW grant of (item_id, tier) is allowed (item flag AND tier
+	// flag both set). Never used for reconstruction or inspection.
+	bool AllowsNewGrant(uint32 item_id, uint8 tier) const;
 
-		const int n = std::snprintf(variant.Name, sizeof(variant.Name), "%s", def->name);
-		if (n < 0 || static_cast<size_t>(n) >= sizeof(variant.Name)) {
-			return false;
-		}
-		variant.Damage = def->damage;
-		return true;
-	}
+	bool IsEnrolled(uint32 item_id) const;
+
+	// Exact match of a bounded name against the configured tier names of one
+	// item id (display-only link inspection). Normal-tier names are the base
+	// item's own name and are handled by the ordinary link path.
+	bool ResolveTierByName(uint32 item_id, const char* name, size_t name_len, uint8& tier) const;
+
+	// Generated display name for (item_id, tier); false if not defined.
+	bool TryGetTierName(uint32 item_id, uint8 tier, std::string& name) const;
+
+	// Stats overridden (exactly) for one item/tier, for GM reporting.
+	bool GetOverrides(uint32 item_id, uint8 tier, std::map<ItemTierStat, int32>& out) const;
+
+	// Multipliers (basis points) defined by the item's group for one tier,
+	// for GM reporting.
+	bool GetModifiers(uint32 item_id, uint8 tier, std::map<ItemTierStat, int32>& out) const;
+
+	// Reproducible configuration fingerprint (hex CRC32 of a canonical
+	// serialization). World and zone log the same value for the same config;
+	// it changes when any rule changes.
+	const std::string& Fingerprint() const { return m_fingerprint; }
+
+private:
+	struct TierInfo {
+		std::string name_prefix;
+		bool allow_new_grants = false;
+	};
+
+	struct ResolvedTier {
+		std::string display_name;
+		std::map<ItemTierStat, int32> overrides; // exact signed final values
+	};
+
+	struct Entry {
+		uint32 item_id = 0;
+		std::string template_group;
+		bool allow_new_grants = false;
+		std::map<uint8, ResolvedTier> tiers;     // only tiers defined in item_tiers
+	};
+
+	std::map<uint8, TierInfo> m_tiers;           // tier_id -> info
+	std::map<uint32, Entry> m_entries;           // item_id -> resolved entry
+	// tier_id -> group -> stat -> basis points
+	std::map<uint8, std::map<std::string, std::map<ItemTierStat, int32>>> m_group_modifiers;
+	std::string m_fingerprint;
+
+friend bool EvaluateItemTier(const ItemTierCatalog& catalog, const ItemData& base, uint8 tier, ItemData& out, std::string& error);
+};
+
+// ---------------------------------------------------------------------------
+// Name generation (single source).
+// ---------------------------------------------------------------------------
+
+// Generates a tiered display name: "<prefix> <base_name>". The result must be
+// 1..63 bytes, printable ASCII 0x20..0x7E (control characters -- including
+// the 0x12 saylink delimiter -- are rejected), with no leading/trailing
+// space. Returns "" and fills error when invalid.
+std::string GenerateItemTierName(const std::string& prefix, const std::string& base_name, std::string& error);
+
+// ---------------------------------------------------------------------------
+// Evaluation (single source of calculation).
+// ---------------------------------------------------------------------------
+
+// Evaluate base under tier into out (a fresh copy). out is only written on
+// success; on failure false is returned, error explains why, and out is not
+// modified. base is never modified -- tiered values are always computed from
+// canonical base data, so repeated reconstruction never accumulates.
+//
+// Rules:
+//   - tier 0 (Normal): out = base copy
+//   - Name := the catalog-generated tier name (fits by construction)
+//   - per stat, in fixed order: if the item's group defines a multiplier for
+//     this tier and the base value is > 0, scale round-half-up in int64
+//     ((base * bp + 5000) / 10000); zero and negative base values are left
+//     unchanged by multiplication. Then an override, if present, replaces the
+//     scaled value with the exact signed final value.
+//   - every intermediate and final value must fit the stat's typed range;
+//     overflow, or a positive value scaling to <= 0 for Damage, fails loudly.
+bool EvaluateItemTier(const ItemTierCatalog& catalog, const ItemData& base, uint8 tier, ItemData& out, std::string& error);
+
+// ---------------------------------------------------------------------------
+// SQL loader (the four bulk queries). Used by SharedDatabase::LoadItemTierCatalog.
+// ---------------------------------------------------------------------------
+
+// Runs the four bulk SELECTs (explicit column lists, deterministic order) and
+// fills the row vectors. On query failure returns false and fills error with
+// the MySQL message (a missing migration surfaces here). All queries run
+// outside the shared-memory mutex.
+bool QueryItemTierConfig(
+	Database& db,
+	std::vector<ItemTierRow>& tiers,
+	std::vector<ItemTierEligibilityRow>& eligibility,
+	std::vector<ItemTierModifierRow>& modifiers,
+	std::vector<ItemTierOverrideRow>& overrides,
+	std::string& error);
 
 } // namespace EQ
 
-#endif /*COMMON_ITEM_TIER_H*/
+#endif // ITEM_TIER_H

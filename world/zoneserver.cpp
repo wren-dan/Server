@@ -1466,6 +1466,13 @@ void ZoneServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p) {
 			LogInfo("Loading items...");
 			if (!database.LoadItems(hotfix_name)) {
 				LogInfo("Error: Could not load item data. But ignoring");
+				// HEROIC_PHASE3: skip the catalog reload -- enrollment
+				// validation resolves base definitions through the item
+				// mapping. The previously published catalog stays in place;
+				// a coordinated restart is required.
+				LogError("Item tier configuration NOT reloaded (item mapping failed); a coordinated restart is required.");
+			} else if (!database.LoadItemTierCatalog()) {
+				LogError("Error: Could not load item tier configuration. Keeping the previous catalog; a coordinated restart is required.");
 			}
 
 			ZSList::Instance()->SendPacket(pack);

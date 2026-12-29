@@ -314,6 +314,13 @@ int main(int argc, char** argv) {
 		LogError("Failed. But ignoring error and going on...");
 	}
 
+	// HEROIC_PHASE3: the tier catalog is built on top of the base items;
+	// fail startup visibly when the configuration is missing or invalid.
+	if(!database.LoadItemTierCatalog()) {
+		LogError("Loading item tier configuration FAILED!");
+		return 1;
+	}
+
 	if(!database.LoadSpells(hotfix_name, &SPDAT_RECORDS, &spells)) {
 		LogError("Loading spells FAILED!");
 		return 1;

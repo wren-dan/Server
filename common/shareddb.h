@@ -14,6 +14,7 @@
 
 #include <list>
 #include <memory>
+#include <mutex>
 
 
 struct NPCFactionList;
@@ -74,12 +75,14 @@ public:
 	// tier is the stored item tier (EQ::ItemTier); defaults to Normal so all
 	// existing callers keep their exact behavior. See common/item_tier.h.
 	EQ::ItemInstance* CreateBaseItem(const EQ::ItemData* item, int8 charges=0, uint8 tier = static_cast<uint8>(EQ::ItemTier::Normal));
-	// Canonical tiered-item creation (HEROIC_PHASE2A): copies the live base
-	// definition by value, applies the tier Name/Damage overrides and stamps
-	// the tier onto the instance. The base definition and shared memory are
-	// never modified, so repeated reconstruction cannot accumulate bonuses.
-	// Normal returns exactly the legacy CreateBaseItem path. Returns nullptr
-	// on a null item, an unsupported tier or a creation failure.
+	// Canonical tiered-item creation (HEROIC_PHASE2A, generalized in
+	// HEROIC_PHASE3): copies the live base definition by value and applies
+	// the catalog-driven tier configuration (generated name, deterministic
+	// stat scaling, per-item overrides) from common/item_tier.h. The base
+	// definition and shared memory are never modified, so repeated
+	// reconstruction cannot accumulate bonuses. Normal returns exactly the
+	// legacy CreateBaseItem path. Returns nullptr on a null item, a missing
+	// catalog/enrollment/definition or a creation failure.
 	EQ::ItemInstance* CreateTieredItem(const EQ::ItemData* item, EQ::ItemTier tier, int8 charges=1);
 
 	// HEROIC_PHASE2B: shared tier-aware item reconstruction. Builds an item
@@ -96,6 +99,18 @@ public:
 	// name, link request or serial number. Returns nullptr only if `item` is
 	// null (an unrecognized tier still yields a base-stat instance).
 	EQ::ItemInstance* ReconstructItem(const EQ::ItemData* item, int8 charges, uint8 stored_tier, const char* context);
+
+	// HEROIC_PHASE3: database-driven item tier catalog. LoadItemTierCatalog
+	// bulk-loads item_tiers / item_tier_eligibility / item_tier_modifiers /
+	// item_tier_overrides after the base items are available, validates the
+	// whole configuration and publishes it atomically; SQL runs outside the
+	// shared-memory mutex. On failure nothing is published and the caller
+	// logs the specific error (a previously published catalog stays in
+	// place). GetItemTierCatalog hands out an immutable shared_ptr copy:
+	// the catalog owns all strings and never points into the items mapping,
+	// so a remap swap can never expose stale item pointers.
+	bool LoadItemTierCatalog();
+	std::shared_ptr<const EQ::ItemTierCatalog> GetItemTierCatalog() const;
 
 		// Web Token Verification
 		bool VerifyToken(std::string token, int& status);
@@ -144,6 +159,12 @@ public:
 protected:
 		uint32 m_shared_items_count = 0;
 		uint32 m_shared_spells_count = 0;
+
+		// HEROIC_PHASE3: immutable item tier catalog (see LoadItemTierCatalog).
+		// Guarded by m_item_tier_catalog_mutex; readers hold shared_ptr copies
+		// that keep a swapped-out catalog alive across a remap.
+		mutable std::mutex                           m_item_tier_catalog_mutex;
+		std::shared_ptr<const EQ::ItemTierCatalog>   m_item_tier_catalog;
 };
 
 #endif /*SHAREDDB_H_*/
