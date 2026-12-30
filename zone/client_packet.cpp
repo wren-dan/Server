@@ -8441,6 +8441,18 @@ void Client::Handle_OP_TradeAcceptClick(const EQApplicationPacket *app)
 			CancelTradeSession(GetID());
 			return;
 		}
+		// HEROIC_PHASE5A: a trade containing any stored-tier item must be
+		// fully receivable by both sides before anything moves; if either
+		// side cannot safely accept every deliverable offer, cancel the
+		// whole exchange (CancelTradeSession refunds both sides). Ordinary
+		// trades keep their existing behavior.
+		if (!PreflightTieredTrade(other))
+		{
+			Message(Chat::Red, "The trade has been cancelled: items cannot be delivered safely.");
+			other->Message(Chat::Red, "The trade has been cancelled: items cannot be delivered safely.");
+			CancelTradeSession(GetID());
+			return;
+		}
 		trade->state = TradeCompleting;
 		other->trade->state = TradeCompleting;
 		other->PlayerTradeEventLog(other->trade, trade);

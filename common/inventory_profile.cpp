@@ -651,8 +651,13 @@ int16 EQ::InventoryProfile::FindFreeSlotForTradeItem(const ItemInstance* inst) {
 			if (!main_inst)
 				continue;
 
-			if ((main_inst->GetID() == inst->GetID()) && (main_inst->GetCharges() < EQMAC_STACKSIZE))
-				return free_slot;
+			if ((main_inst->GetID() == inst->GetID()) && (main_inst->GetCharges() < EQMAC_STACKSIZE)) {
+				// HEROIC_PHASE5A: only merge stacks of the same base ID *and* the
+				// same stored tier (trade_tier.h / zone/inventory.cpp TryStacking
+				// convention); tiered duplicates must stay independent.
+				if (main_inst->GetItemTier() == inst->GetItemTier())
+					return free_slot;
+			}
 		}
 
 		for (int16 free_slot = invslot::GENERAL_BEGIN; free_slot <= invslot::GENERAL_END; ++free_slot) {
@@ -668,8 +673,11 @@ int16 EQ::InventoryProfile::FindFreeSlotForTradeItem(const ItemInstance* inst) {
 					if (!sub_inst)
 						continue;
 
-					if ((sub_inst->GetID() == inst->GetID()) && (sub_inst->GetCharges() < EQMAC_STACKSIZE))
-						return InventoryProfile::CalcSlotId(free_slot, free_bag_slot);
+					if ((sub_inst->GetID() == inst->GetID()) && (sub_inst->GetCharges() < EQMAC_STACKSIZE)) {
+						// HEROIC_PHASE5A: same ID + stored tier rule as above.
+						if (sub_inst->GetItemTier() == inst->GetItemTier())
+							return InventoryProfile::CalcSlotId(free_slot, free_bag_slot);
+					}
 				}
 			}
 		}

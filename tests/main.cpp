@@ -34,6 +34,7 @@
 #include "item_tier_test.h"
 #include "item_tier_loot_test.h"
 #include "corpse_tier_test.h"
+#include "trade_tier_test.h"
 #include "../common/eqemu_config.h"
 #include "../common/eqemu_logsys.h"
 
@@ -64,6 +65,7 @@ int main()
 		tests.add(new ItemTierTest());
 		tests.add(new ItemTierLootTest());
 		tests.add(new CorpseTierTest());
+		tests.add(new TradeTierTest());
 		tests.run(*output, true);
 	} catch(...) {
 		return -1;

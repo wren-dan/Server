@@ -20,6 +20,7 @@ SET(tests_headers
 	memory_mapped_file_test.h
 	string_util_test.h
 	skills_util_test.h
+	trade_tier_test.h
 )
 
 ADD_EXECUTABLE(tests ${tests_sources} ${tests_headers})

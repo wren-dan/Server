@@ -84,6 +84,7 @@ SET(common_sources
     strings.cpp
     textures.cpp
     timer.cpp
+    trade_tier.cpp
     unix.cpp
     uuid.cpp
     xml_parser.cpp
@@ -466,6 +467,7 @@ SET(common_headers
     strings.h
     textures.h
     timer.h
+    trade_tier.h
     types.h
     unix.h
     uuid.h

@@ -841,6 +841,9 @@ public:
 	void AddWeaponAttackFatigue(const EQ::ItemInstance *weapon);
 
 	bool	CheckTradeLoreConflict(Client* other);
+	// HEROIC_PHASE5A: pre-exchange delivery check for trades containing any
+	// stored-tier item (both sides planned together); false => cancel the trade.
+	bool	PreflightTieredTrade(Client* other);
 	void	LinkDead();
 
 	//remove charges/multiple objects from inventory:

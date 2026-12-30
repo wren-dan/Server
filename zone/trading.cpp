@@ -22,6 +22,7 @@
 #include "../common/strings.h"
 #include "../common/misc_functions.h"
 #include "../common/events/player_event_logs.h"
+#include "../common/trade_tier.h"
 
 #include "client.h"
 #include "entity.h"
@@ -168,7 +169,11 @@ void Trade::AddEntity(uint16 trade_slot_id, uint32 stack_size) {
 	// it looks like the original code attempted to allow stacking...
 	// (it just didn't handle partial stack move actions -U)
 	if (stack_size > 0) {
-		if (!inst->IsStackable() || !inst2 || !inst2->GetItem() || (inst->GetID() != inst2->GetID()) || (stack_size > inst->GetCharges())) {
+		// HEROIC_PHASE5A: merge only on base ID *and* stored tier (trade_tier.h,
+		// consistent with TryStacking in zone/inventory.cpp); tiered duplicates
+		// must stay independent stacks.
+		if (!inst->IsStackable() || !inst2 || !inst2->GetItem() || (inst->GetID() != inst2->GetID()) ||
+			(inst->GetItemTier() != inst2->GetItemTier()) || (stack_size > inst->GetCharges())) {
 			client->Kick("Error stacking item in trade");
 			return;
 		}
@@ -232,6 +237,145 @@ void Client::RefundOwnTrade()
 {
 	FinishTrade(this);
 	trade->Reset();
+}
+
+// ##########################################
+// HEROIC_PHASE5A: tier-safe trade delivery helpers
+// ##########################################
+
+// Same per-item deliverability rule FinishTrade applies when moving a trade
+// slot offer into the receiver's inventory. Offers failing it are refunded to
+// the giver (cursor) and never consume receiver capacity.
+static bool TradeOfferDeliverable(const EQ::ItemInstance* inst, Client* giver, Client* receiver)
+{
+	if (!inst || !inst->GetItem())
+		return false;
+	return inst->GetItem()->NoDrop != 0 ||
+		giver->Admin() >= RuleI(Character, MinStatusForNoDropExemptions) ||
+		RuleI(World, FVNoDropFlag) == 1 ||
+		receiver == giver;
+}
+
+// Collect one side's deliverable trade offers in Client::FinishTrade processing
+// order: bags first (their contents travel inside the container and consume no
+// extra receiver capacity), then stackables, then everything else. Bag children
+// are deliberately not listed: they are moved inside the container itself, or
+// refunded to the giver when excluded.
+static void CollectTradeOffers(Client* client, Client* receiver, std::vector<const EQ::ItemInstance*>& offers)
+{
+	std::vector<const EQ::ItemInstance*> bags, stackables, others;
+	for (int16 slot = EQ::invslot::TRADE_BEGIN; slot <= EQ::invslot::TRADE_END; ++slot) {
+		const EQ::ItemInstance* inst = client->GetInv().GetItem(slot);
+		if (!inst || !inst->GetItem())
+			continue;
+		if (!TradeOfferDeliverable(inst, client, receiver))
+			continue;
+		if (inst->IsClassBag())
+			bags.push_back(inst);
+		else if (inst->IsStackable())
+			stackables.push_back(inst);
+		else
+			others.push_back(inst);
+	}
+	offers.insert(offers.end(), bags.begin(), bags.end());
+	offers.insert(offers.end(), stackables.begin(), stackables.end());
+	offers.insert(offers.end(), others.begin(), others.end());
+}
+
+// HEROIC_PHASE5A: a trade containing any stored-tier item must be fully
+// receivable by both sides before anything moves. Both directions are planned
+// together (common/trade_tier.cpp) so a single free slot is never promised to
+// two offers; if either side cannot safely accept, the whole exchange is
+// cancelled (CancelTradeSession refunds both sides). Ordinary trades keep
+// their existing behavior.
+bool Client::PreflightTieredTrade(Client* other)
+{
+	if (!other)
+		return false;
+
+	// HEROIC_PHASE5A review F1: the gate scans every trade slot offer --
+	// including bag contents and offers excluded by NoDrop deliverability --
+	// so a tier hidden inside a bag (or on an excluded container) still
+	// arms the plan. GetItemTier() alone would miss those.
+	auto side_has_stored_tier = [](Client* client) {
+		for (int16 slot = EQ::invslot::TRADE_BEGIN; slot <= EQ::invslot::TRADE_END; ++slot) {
+			const EQ::ItemInstance* inst = client->GetInv().GetItem(slot);
+			if (inst && EQ::InstanceTierPresent(inst))
+				return true;
+		}
+		return false;
+	};
+	if (!side_has_stored_tier(this) && !side_has_stored_tier(other))
+		return true; // ordinary trade: existing behavior
+
+	std::vector<const EQ::ItemInstance*> my_offers, other_offers;
+	CollectTradeOffers(this, other, my_offers);
+	CollectTradeOffers(other, this, other_offers);
+
+	// HEROIC_PHASE5A review F3: Handle_OP_TradeAcceptClick runs
+	// this->FinishTrade (this -> other) first, and refunds of this side's
+	// excluded offers land on this side's cursor then (FinishTrade step 1:
+	// excluded containers and tiered children). The second direction's
+	// receiver plan (receiver = this) must not promise that cursor. The
+	// other side's refunds happen during the second transfer, after both
+	// plans are consumed, so they need no accounting.
+	auto side_refunds_to_cursor = [](Client* giver, Client* receiver) {
+		for (int16 slot = EQ::invslot::TRADE_BEGIN; slot <= EQ::invslot::TRADE_END; ++slot) {
+			const EQ::ItemInstance* inst = giver->GetInv().GetItem(slot);
+			if (!inst || !inst->GetItem() || TradeOfferDeliverable(inst, giver, receiver))
+				continue;
+			if (inst->IsClassBag())
+				return true; // excluded container -> PushItemOnCursor
+			if (EQ::InstanceTierPresent(inst))
+				return true; // tiered child -> RefundTradeItemSafely cursor route
+		}
+		return false;
+	};
+	bool my_cursor_blocked = side_refunds_to_cursor(this, other);
+
+	EQ::TradeDeliveryCheck mine = EQ::PlanTradeSideDelivery(other->GetInv(), my_offers);
+	EQ::TradeDeliveryCheck theirs = EQ::PlanTradeSideDelivery(GetInv(), other_offers, my_cursor_blocked);
+
+	if (!mine.ok || !theirs.ok) {
+		if (!mine.ok)
+			LogTrading("[PHASE5A] preflight: [{}] cannot safely receive the offered items: {}", other->GetName(), mine.reason);
+		if (!theirs.ok)
+			LogTrading("[PHASE5A] preflight: [{}] cannot safely receive the offered items: {}", GetName(), theirs.reason);
+		return false;
+	}
+	return true;
+}
+
+// HEROIC_PHASE5A: never ground-drop an item with a stored tier -- the object
+// table persists only item ID and charges, so pickup would rebuild base stats
+// and lose the tier. Review F4: a bag's children count too (SaveWorldContainer
+// persists neither tiers nor NoDrop==0 children), so InstanceTierPresent --
+// not GetItemTier() alone -- decides. The cursor queue persists the full
+// instance (SaveCursor -> UpdateInventorySlot saves bag children with their
+// tiers) and is the safe refund route. Ordinary items keep the existing
+// ground drop fallback.
+static void RefundTradeItemSafely(Client* giver, Client* drop_location, const EQ::ItemInstance* inst)
+{
+	if (EQ::InstanceTierPresent(inst)) {
+		giver->PushItemOnCursor(*inst, true);
+	} else {
+		drop_location->CreateGroundObject(inst, glm::vec4(drop_location->GetX(), drop_location->GetY(), drop_location->GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
+	}
+}
+
+// HEROIC_PHASE5A review F2: PutItemInInventory clones the item into the slot
+// (InventoryProfile::PutItem -> inst.Clone()) BEFORE saving, so a false
+// return can mean "nothing was saved" while the clone sits in memory with no
+// database row. Every trade placement failure rolls that memory-only copy
+// back before refunding, so the refund cannot duplicate an item that a later
+// save would persist. The target slot was empty before the placement (the
+// finder never targets an occupied slot except merge stacks, whose originals
+// the caller restores), and undoing a failed save needs no database write.
+// client_update=true keeps the client's view in sync -- it already received
+// the placement packet.
+static void RollBackTradePlacement(Client* owner, int16 slot_id)
+{
+	owner->DeleteItemInInventory(slot_id, 0, true, false);
 }
 
 void Client::CancelPendingTradeRequests()
@@ -327,11 +471,22 @@ void Client::ResetTrade() {
 			int16 free_slot = m_inv.FindFreeSlotForTradeItem(inst);
 
 			if (free_slot != INVALID_INDEX) {
-				PutItemInInventory(free_slot, *inst);
-				SendItemPacket(free_slot, inst, ItemPacketTrade);
+				// HEROIC_PHASE5A review F2: PutItemInInventory saves after the
+				// in-memory put; a false result means the item is memory-only.
+				// Roll it back and refund safely instead of deleting the trade
+				// slot and losing the item on the next zone/relog.
+				if (PutItemInInventory(free_slot, *inst)) {
+					SendItemPacket(free_slot, inst, ItemPacketTrade);
+				}
+				else {
+					RollBackTradePlacement(this, free_slot);
+					RefundTradeItemSafely(this, this, inst);
+				}
 			}
 			else {
-				CreateGroundObject(inst, glm::vec4(GetX(), GetY(), GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
+				// HEROIC_PHASE5A: never ground-drop stored-tier items (the object
+				// table persists only ID + charges); refund to the cursor instead.
+				RefundTradeItemSafely(this, this, inst);
 			}
 
 			DeleteItemInInventory(trade_slot);
@@ -357,11 +512,15 @@ void Client::ResetTrade() {
 					break;
 				}
 
-				if (partial_inst->GetID() != inst->GetID()) {
+				// HEROIC_PHASE5A: never merge across stored tiers.
+				if (partial_inst->GetID() != inst->GetID() || partial_inst->GetItemTier() != inst->GetItemTier()) {
 					LogDebug("[CLIENT] Client::ResetTrade() - an incompatible location reference was returned by Inventory::FindFreeSlotForTradeItem()");
 
 					break;
 				}
+
+				int16 old_charges = inst->GetCharges();
+				int16 partial_charges = partial_inst->GetCharges();
 
 				if ((partial_inst->GetCharges() + inst->GetCharges()) > EQMAC_STACKSIZE) {
 					int16 new_charges = (partial_inst->GetCharges() + inst->GetCharges()) - EQMAC_STACKSIZE;
@@ -374,8 +533,21 @@ void Client::ResetTrade() {
 					inst->SetCharges(0);
 				}
 
-				PutItemInInventory(free_slot, *partial_inst);
-				SendItemPacket(free_slot, partial_inst, ItemPacketTrade);
+				// HEROIC_PHASE5A review F2: PutItemInInventory saves after the
+				// in-memory put; on a failed save the merged clone is
+				// memory-only. Restore both stacks, put the original back, and
+				// refund the remaining trade stack instead of losing it.
+				if (PutItemInInventory(free_slot, *partial_inst)) {
+					SendItemPacket(free_slot, partial_inst, ItemPacketTrade);
+				}
+				else {
+					inst->SetCharges(old_charges);
+					partial_inst->SetCharges(partial_charges);
+					GetInv().PutItem(free_slot, *partial_inst);
+					RefundTradeItemSafely(this, this, inst);
+					DeleteItemInInventory(trade_slot);
+					break;
+				}
 
 				if (inst->GetCharges() == 0) {
 					DeleteItemInInventory(trade_slot);
@@ -399,7 +571,8 @@ void Client::ResetTrade() {
 
 				EQ::ItemInstance *bias_inst = GetInv().GetItem(bias_slot);
 
-				if (!bias_inst || (bias_inst->GetID() != inst->GetID()) || (bias_inst->GetCharges() >= EQMAC_STACKSIZE)) {
+				// HEROIC_PHASE5A: never merge across stored tiers.
+				if (!bias_inst || (bias_inst->GetID() != inst->GetID()) || (bias_inst->GetItemTier() != inst->GetItemTier()) || (bias_inst->GetCharges() >= EQMAC_STACKSIZE)) {
 					continue;
 				}
 
@@ -431,11 +604,22 @@ void Client::ResetTrade() {
 			int16 free_slot = m_inv.FindFreeSlotForTradeItem(inst);
 
 			if (free_slot != INVALID_INDEX) {
-				PutItemInInventory(free_slot, *inst);
-				SendItemPacket(free_slot, inst, ItemPacketTrade);
+				// HEROIC_PHASE5A review F2: PutItemInInventory saves after the
+				// in-memory put; a false result means the item is memory-only.
+				// Roll it back and refund safely instead of deleting the trade
+				// slot and losing the item on the next zone/relog.
+				if (PutItemInInventory(free_slot, *inst)) {
+					SendItemPacket(free_slot, inst, ItemPacketTrade);
+				}
+				else {
+					RollBackTradePlacement(this, free_slot);
+					RefundTradeItemSafely(this, this, inst);
+				}
 			}
 			else {
-				CreateGroundObject(inst, glm::vec4(GetX(), GetY(), GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
+				// HEROIC_PHASE5A: never ground-drop stored-tier items (the object
+				// table persists only ID + charges); refund to the cursor instead.
+				RefundTradeItemSafely(this, this, inst);
 			}
 
 			DeleteItemInInventory(trade_slot);
@@ -466,15 +650,21 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 				if (inst && inst->IsClassBag()) {
 					LogTrading("Giving container [{}] ([{}]) in slot [{}] to [{}]", inst->GetItem()->Name, inst->GetItem()->ID, trade_slot, other->GetName());
 
-					if (inst->GetItem()->NoDrop != 0 || 
-						Admin() >= RuleI(Character, MinStatusForNoDropExemptions) || 
-						RuleI(World, FVNoDropFlag) == 1 || 
-						other == this
-						) {
+					if (TradeOfferDeliverable(inst, this, other)) {
 						int16 free_slot = other->GetInv().FindFreeSlotForTradeItem(inst);
 
 						if (free_slot != INVALID_INDEX) {
-							if (other->PutItemInInventory(free_slot, *inst, true)) {
+							// HEROIC_PHASE5A: contents travel inside the container
+							// clone, but every included child is re-placed individually
+							// below; strip the contents from the delivery clone so an
+							// excluded (NoDrop) child cannot arrive through the clone
+							// and no child is placed twice.
+							EQ::ItemInstance* delivery_clone = inst->Clone();
+							delivery_clone->Clear();
+							bool placed = other->PutItemInInventory(free_slot, *delivery_clone, true);
+							safe_delete(delivery_clone);
+
+							if (placed) {
 								LogTrading("Container [{}] ([{}]) successfully transferred, deleting from trade slot [{}].", inst->GetItem()->Name, inst->GetItem()->ID, trade_slot);
 
 								// step 1a: process items in bags
@@ -483,43 +673,57 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 									trade_bag_slot <= EQ::invbag::TRADE_BAGS_BEGIN + (trade_slot - EQ::invslot::TRADE_BEGIN) * EQ::invbag::SLOT_COUNT + 9;
 									++trade_bag_slot)
 								{
-									const EQ::ItemInstance *inst = m_inv[trade_bag_slot];
+									const EQ::ItemInstance* child = m_inv[trade_bag_slot];
 
-									if (inst) {
-										LogTrading("Giving item in container [{}] ([{}]) in slot [{}] to [{}]", inst->GetItem()->Name, inst->GetItem()->ID, trade_bag_slot, other->GetName());
-	
-										if (inst->GetItem()->NoDrop != 0 || Admin() >= RuleI(Character, MinStatusForNoDropExemptions) || RuleI(World, FVNoDropFlag) == 1 || other == this) {
+									if (child) {
+										LogTrading("Giving item in container [{}] ([{}]) in slot [{}] to [{}]", child->GetItem()->Name, child->GetItem()->ID, trade_bag_slot, other->GetName());
+
+										bool child_dropitem = false;
+										if (TradeOfferDeliverable(child, this, other)) {
 											int16 free_bag_slot = other->GetInv().CalcSlotId(free_slot, bagidx);
 											LogTrading("Free slot is: [{}]. Slot bag is in: [{}] Index is: [{}]", free_bag_slot, free_slot, bagidx);
 											if (free_bag_slot != INVALID_INDEX) {
-												if (other->PutItemInInventory(free_bag_slot, *inst, true)) {
-													LogTrading("Container item [{}] ([{}]) successfully transferred, deleting from trade slot [{}].", inst->GetItem()->Name, inst->GetItem()->ID, trade_bag_slot);
+												if (other->PutItemInInventory(free_bag_slot, *child, true)) {
+													LogTrading("Container item [{}] ([{}]) successfully transferred, deleting from trade slot [{}].", child->GetItem()->Name, child->GetItem()->ID, trade_bag_slot);
 												}
-
 												else {
-													LogTrading("Transfer of container item [{}] ([{}]) to [{}] failed, returning to giver.", inst->GetItem()->Name, inst->GetItem()->ID, other->GetName());
-													dropitem = true;
+													LogTrading("Transfer of container item [{}] ([{}]) to [{}] failed, returning to giver.", child->GetItem()->Name, child->GetItem()->ID, other->GetName());
+													// HEROIC_PHASE5A review F2: the child clone sits in the
+													// receiver's bag slot with no database row; roll it back
+													// before the refund duplicates it.
+													RollBackTradePlacement(other, free_bag_slot);
+													child_dropitem = true;
 												}
 											}
 											else {
-												LogTrading("[{}] inventory is full, returning container item [{}] ([{}]) to giver.", other->GetName(), inst->GetItem()->Name, inst->GetItem()->ID);
-												dropitem = true;
+												LogTrading("[{}] inventory is full, returning container item [{}] ([{}]) to giver.", other->GetName(), child->GetItem()->Name, child->GetItem()->ID);
+												child_dropitem = true;
 											}
 										}
 										else {
-											LogTrading("Container item [{}] ([{}]) is NoDrop, returning to giver.", inst->GetItem()->Name, inst->GetItem()->ID);
-											PushItemOnCursor(*inst, true);
+											LogTrading("Container item [{}] ([{}]) is NoDrop, returning to giver.", child->GetItem()->Name, child->GetItem()->ID);
+											PushItemOnCursor(*child, true);
 										}
+
+										// HEROIC_PHASE5A: per-child refund (no sticky
+										// dropitem), before the slot deletion so the
+										// instance is still owned by this inventory, and
+										// tier-safe (stored-tier items go to the cursor,
+										// never to a tier-losing ground drop).
+										if (child_dropitem)
+											RefundTradeItemSafely(this, other, child);
+
 										DeleteItemInInventory(trade_bag_slot);
-									}
-									if(dropitem) {
-										other->CreateGroundObject(inst, glm::vec4(other->GetX(), other->GetY(), other->GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
 									}
 									bagidx++;
 								}
 							}
 							else {
 								LogTrading("Transfer of container [{}] ([{}]) to [{}] failed, returning to giver.", inst->GetItem()->Name, inst->GetItem()->ID, other->GetName());
+								// HEROIC_PHASE5A review F2: roll back the memory-only bag
+								// clone before the refund duplicates it (children were not
+								// placed -- step 1a only runs after a successful bag put).
+								RollBackTradePlacement(other, free_slot);
 								dropitem = true;
 							}
 						}
@@ -533,11 +737,12 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 						PushItemOnCursor(*inst, true);
 					}
 
-					DeleteItemInInventory(trade_slot);
-				}
+					// HEROIC_PHASE5A: refund before the deletion (no stale pointer);
+					// tier-safe fallback.
+					if (dropitem)
+						RefundTradeItemSafely(this, other, inst);
 
-				if(dropitem) {
-					other->CreateGroundObject(inst, glm::vec4(other->GetX(), other->GetY(), other->GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
+					DeleteItemInInventory(trade_slot);
 				}
 			}
 
@@ -560,7 +765,8 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 							break;
 						}
 
-						if (partial_inst->GetID() != inst->GetID()) {
+						// HEROIC_PHASE5A: never merge across stored tiers.
+						if (partial_inst->GetID() != inst->GetID() || partial_inst->GetItemTier() != inst->GetItemTier()) {
 							LogTrading("[CLIENT] Client::ResetTrade() - an incompatible location reference was returned by Inventory::FindFreeSlotForTradeItem()");
 							break;
 						}
@@ -595,6 +801,15 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 
 							inst->SetCharges(old_charges);
 							partial_inst->SetCharges(partial_charges);
+							// HEROIC_PHASE5A review F2: PutItemInInventory cloned the
+							// merged stack into the slot before saving; when the save
+							// fails the clone is memory-only. Put the restored original
+							// back so memory matches the unchanged row, then refund the
+							// remaining trade stack instead of leaving it for step 3's
+							// raw placement (which would overwrite the partial stack).
+							other->GetInv().PutItem(partial_slot, *partial_inst);
+							RefundTradeItemSafely(this, other, inst);
+							DeleteItemInInventory(trade_slot);
 							break;
 						}
 
@@ -619,7 +834,8 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 
 						EQ::ItemInstance *bias_inst = GetInv().GetItem(bias_slot);
 
-						if (!bias_inst || (bias_inst->GetID() != inst->GetID()) || (bias_inst->GetCharges() >= EQMAC_STACKSIZE)) {
+						// HEROIC_PHASE5A: never merge across stored tiers.
+						if (!bias_inst || (bias_inst->GetID() != inst->GetID()) || (bias_inst->GetItemTier() != inst->GetItemTier()) || (bias_inst->GetCharges() >= EQMAC_STACKSIZE)) {
 							continue;
 						}
 
@@ -652,7 +868,7 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 				if (inst) {
 					LogTrading("Giving item [{}] ([{}]) in slot [{}] to [{}]", inst->GetItem()->Name, inst->GetItem()->ID, trade_slot, other->GetName());
 
-					if (inst->GetItem()->NoDrop != 0 || Admin() >= RuleI(Character, MinStatusForNoDropExemptions) || RuleI(World, FVNoDropFlag) == 1 || other == this) {
+					if (TradeOfferDeliverable(inst, this, other)) {
 						int16 free_slot = other->GetInv().FindFreeSlotForTradeItem(inst);
 
 						if (free_slot != INVALID_INDEX) {
@@ -661,6 +877,9 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 							}
 							else {
 								LogTrading("Transfer of Item [{}] ([{}]) to [{}] failed, returning to giver.", inst->GetItem()->Name, inst->GetItem()->ID, other->GetName());
+								// HEROIC_PHASE5A review F2: roll back the memory-only item
+								// clone before the refund duplicates it.
+								RollBackTradePlacement(other, free_slot);
 								dropitem = true;
 							}
 						}
@@ -674,10 +893,12 @@ void Client::FinishTrade(Mob *tradingWith, bool finalizer, void *event_entry)
 						PushItemOnCursor(*inst, true);
 					}
 
+					// HEROIC_PHASE5A: refund before the deletion (no stale pointer);
+					// tier-safe fallback.
+					if (dropitem)
+						RefundTradeItemSafely(this, other, inst);
+
 					DeleteItemInInventory(trade_slot);
-				}
-				if(dropitem) {
-					other->CreateGroundObject(inst, glm::vec4(other->GetX(), other->GetY(), other->GetZ(), 0), RuleI(Groundspawns, FullInvDecayTime), true);
 				}
 			}
 
@@ -877,6 +1098,56 @@ bool Client::CheckTradeLoreConflict(Client* other)
 		if (other->CheckLoreConflict(inst->GetItem())) {
 			lore_item_ids.emplace_back(inst->GetItem()->ID);
 			has_lore_item = true;
+		}
+	}
+
+	// HEROIC_PHASE5A: offers must also not duplicate lore within the same
+	// side -- the receiver would end up holding two copies of a lore item
+	// (or two artifacts). The receiver scans above cannot see this:
+	// CheckLoreConflict only inspects the receiver's inventory and
+	// HasArtifactItem does not scan trade slots. Count deliverable offers
+	// only (excluded NoDrop offers are refunded to the giver and never
+	// reach the receiver).
+	{
+		std::map<uint32, int> offered_lore_counts;
+		int offered_artifact_count = 0;
+
+		for (int16 index = EQ::invslot::TRADE_BEGIN; index <= EQ::invslot::TRADE_END; index++) {
+			const auto inst = m_inv[index];
+			if (!inst || !inst->GetItem() || !TradeOfferDeliverable(inst, this, other)) {
+				continue;
+			}
+			if (inst->GetItem()->Lore[0] == '#') {
+				offered_artifact_count++;
+			} else if (inst->GetItem()->Lore[0] == '*') {
+				offered_lore_counts[inst->GetItem()->ID]++;
+			}
+		}
+
+		for (int16 index = EQ::invbag::TRADE_BAGS_BEGIN; index <= EQ::invbag::TRADE_BAGS_END; index++) {
+			const auto inst = m_inv[index];
+			if (!inst || !inst->GetItem() || !TradeOfferDeliverable(inst, this, other)) {
+				continue;
+			}
+			if (inst->GetItem()->Lore[0] == '#') {
+				offered_artifact_count++;
+			} else if (inst->GetItem()->Lore[0] == '*') {
+				offered_lore_counts[inst->GetItem()->ID]++;
+			}
+		}
+
+		bool duplicate_offered_lore = offered_artifact_count >= 2;
+		for (const auto &entry : offered_lore_counts) {
+			if (entry.second >= 2) {
+				duplicate_offered_lore = true;
+			}
+		}
+
+		if (duplicate_offered_lore) {
+			has_lore_item = true;
+			if (RuleB(Character, PlayerTradingLoreFeedback)) {
+				Message(Chat::Red, "The trade offers duplicate lore items and cannot be completed.");
+			}
 		}
 	}
 
