@@ -43,6 +43,7 @@ SET(common_sources
     item_instance.cpp
     item_tier.cpp
     item_tier_loot.cpp
+    item_tier_planner.cpp
     json_config.cpp
     light_source.cpp
     md5.cpp
@@ -417,6 +418,7 @@ SET(common_headers
     item_fieldlist.h
     item_instance.h
     item_tier.h
+    item_tier_planner.h
     json_config.h
     light_source.h
     linked_list.h
