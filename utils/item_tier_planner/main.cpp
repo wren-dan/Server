@@ -37,6 +37,7 @@
 #include "../../common/item_tier.h"
 #include "../../common/item_tier_loot.h"
 #include "../../common/item_tier_planner.h"
+#include "../../common/json/json.hpp" // nlohmann::json for loot_plan.json / manifest.json
 #include "../../common/path_manager.h"
 #include "../../common/platform.h"
 #include "../../common/rulesys.h"
@@ -58,6 +59,11 @@ struct Options {
 	std::string sharedmem_prefix;
 	size_t batch_size = 64;
 	bool include_enrolled = true;
+	// Phase 6C loot commands.
+	std::string npc_profiles_file;   // loot-scan: npc_type_id,profile CSV
+	std::string profile_rates_file;  // loot-scan: profile,heroic_bp,legendary_bp CSV
+	std::string manifest_file;       // loot-verify: BATCH/manifest.json
+	std::string expect;              // loot-verify: staged | active
 };
 
 struct NpcItemAgg {
@@ -73,6 +79,11 @@ void PrintUsage(const char* argv0)
 		"Usage:\n"
 		"  {0} scan [options]\n"
 		"  {0} export --reviewed FILE --plan FILE [options]\n"
+		"  {0} loot-scan --config DIR --items-from db|sharedmem --out SCAN [options]\n"
+		"  {0} loot-export --config DIR --items-from db|sharedmem --plan SCAN/loot_plan.json\n"
+		"                 --reviewed reviewed_pairs.csv --out BATCH [options]\n"
+		"  {0} loot-verify --config DIR --items-from db|sharedmem --manifest BATCH/manifest.json\n"
+		"                 --expect staged|active\n"
 		"  {0} validate-config [options]\n"
 		"\n"
 		"scan options:\n"
@@ -89,6 +100,20 @@ void PrintUsage(const char* argv0)
 		"  --reviewed FILE         explicit reviewed item id list (one per line)\n"
 		"  --plan FILE             scan plan file (fingerprint/digest/groups)\n"
 		"  --out DIR               output directory for SQL/manifest files\n"
+		"\n"
+		"loot-scan options:\n"
+		"  --npc-profiles FILE     optional npc_type_id,profile CSV (exact keys only)\n"
+		"  --profile-rates FILE    optional profile,heroic_bp,legendary_bp CSV\n"
+		"  --out DIR               output directory (default .)\n"
+		"loot-export options:\n"
+		"  --reviewed FILE         reviewed pairs CSV (decision columns: approved,\n"
+		"                          enable_item_grants; template from loot-scan)\n"
+		"  --plan FILE             SCAN/loot_plan.json from loot-scan\n"
+		"  --npc-profiles/--profile-rates  must match the scan that produced the plan\n"
+		"  --out DIR               output directory for SQL/manifest files\n"
+		"loot-verify options:\n"
+		"  --manifest FILE         BATCH/manifest.json from loot-export\n"
+		"  --expect staged|active  expected database state (checks rows, not reloads)\n"
 		"\n"
 		"The tool is read-only: it never writes to the database and never\n"
 		"enables grants or loot generation.\n",
@@ -120,6 +145,10 @@ bool ParseArgs(int argc, char** argv, std::string& command, Options& opts)
 		else if (arg == "--sharedmem-prefix") opts.sharedmem_prefix = next();
 		else if (arg == "--batch") opts.batch_size = static_cast<size_t>(strtoul(next().c_str(), nullptr, 10));
 		else if (arg == "--no-enrolled") opts.include_enrolled = false;
+		else if (arg == "--npc-profiles") opts.npc_profiles_file = next();
+		else if (arg == "--profile-rates") opts.profile_rates_file = next();
+		else if (arg == "--manifest") opts.manifest_file = next();
+		else if (arg == "--expect") opts.expect = next();
 		else {
 			fmt::print(stderr, "error: unknown argument {}\n", arg);
 			return false;
@@ -970,13 +999,934 @@ int RunValidateConfig(const Options& opts)
 	return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6C: loot pair discovery (bulk, read-only). One candidate per exact
+// (npc_type_id, item_id) pair; every static path is retained until after
+// classification. Mirrors zone/loot.cpp semantics: loot-table probability,
+// multipliers, drop limits, fractional chances, expansion and content flags.
+// ---------------------------------------------------------------------------
+
+struct LootScanData {
+	std::vector<EQ::PlannerNpcPair> pairs;
+	std::vector<EQ::ItemTierLootRule> rules; // all rules, enabled and disabled
+	std::vector<EQ::ItemTierRow> tiers;
+	std::vector<EQ::ItemTierEligibilityRow> eligibility;
+	std::vector<EQ::ItemTierModifierRow> modifiers;
+	std::vector<EQ::ItemTierOverrideRow> overrides;
+	std::map<uint32, bool> item_grants; // enrolled item_id -> allow_new_grants
+	std::map<uint8, bool> tier_grants;  // tier_id -> allow_new_grants
+	EQ::ItemTierItemLookup lookup;
+	uint32 max_key = 0;
+	std::string catalog_fingerprint;
+	std::string base_digest;
+	std::string content_fingerprint;
+	std::string source_fingerprint;
+	std::string rules_fingerprint;
+	std::string profiles_fingerprint;
+	std::string fingerprint; // combined plan fingerprint
+	std::vector<std::string> warnings;
+};
+
+// Reads a file fully; false when it cannot be opened.
+bool ReadWholeFile(const std::string& path, std::string& out)
+{
+	std::ifstream in(path);
+	if (!in) {
+		return false;
+	}
+	std::ostringstream buffer;
+	buffer << in.rdbuf();
+	out = buffer.str();
+	return true;
+}
+
+std::string JoinIds(const std::vector<uint32>& ids)
+{
+	std::string out;
+	for (uint32 id : ids) {
+		if (!out.empty()) out += ",";
+		out += std::to_string(id);
+	}
+	return out;
+}
+
+bool CollectLootScanData(const Options& opts, SharedDatabase& database, LootScanData& data, std::string& error)
+{
+	if (!LoadBaseItems(opts, database, data.lookup, data.max_key)) {
+		error = "failed to load base items";
+		return false;
+	}
+
+	// Live configuration through the production validator.
+	if (!EQ::QueryItemTierConfig(database, data.tiers, data.eligibility, data.modifiers, data.overrides, error)) {
+		return false;
+	}
+	std::unique_ptr<EQ::ItemTierCatalog> catalog;
+	if (!EQ::ItemTierCatalog::Build(data.tiers, data.eligibility, data.modifiers, data.overrides,
+			data.lookup, catalog, error)) {
+		return false;
+	}
+	data.catalog_fingerprint = catalog->Fingerprint();
+	for (const auto& row : data.tiers) {
+		data.tier_grants[row.tier_id] = row.allow_new_grants;
+	}
+	for (const auto& row : data.eligibility) {
+		data.item_grants[row.item_id] = row.allow_new_grants;
+	}
+
+	// All Phase 4 rules, including disabled rows (never assumed absent).
+	if (!EQ::QueryItemTierLootRules(database, data.rules, error)) {
+		error = fmt::format("loot rule query failed: {}", error);
+		return false;
+	}
+
+	// Enrollment manifest: unique enrolled ids with their grant state.
+	std::vector<uint32> enrolled_ids;
+	for (const auto& row : data.eligibility) {
+		enrolled_ids.push_back(row.item_id);
+	}
+	std::sort(enrolled_ids.begin(), enrolled_ids.end());
+	enrolled_ids.erase(std::unique(enrolled_ids.begin(), enrolled_ids.end()), enrolled_ids.end());
+
+	// Bulk pair-level path discovery for enrolled items. Keep lootdrop_entries
+	// outermost (MariaDB 10.11 join-order quirk verified against the base
+	// dump). All drop semantics columns are selected so classification can
+	// mirror zone/loot.cpp exactly.
+	std::vector<EQ::PlannerLootSourcePath> paths;
+	std::map<uint32, std::string> npc_names;
+	std::map<uint32, uint8> npc_levels;
+	std::map<uint32, bool> npc_raid;
+	std::map<uint32, bool> npc_rare;
+	std::set<uint32> discovered_npcs;
+	for (size_t i = 0; i < enrolled_ids.size(); i += 500) {
+		const size_t end = std::min(enrolled_ids.size(), i + 500);
+		std::string id_list;
+		for (size_t j = i; j < end; ++j) {
+			if (!id_list.empty()) id_list += ",";
+			id_list += std::to_string(enrolled_ids[j]);
+		}
+		auto result = database.QueryDatabase(fmt::format(
+			"SELECT n.id, n.name, n.level, n.raid_target, n.rare_spawn,"
+			" de.item_id, de.lootdrop_id, de.chance,"
+			" le.loottable_id, le.probability, le.droplimit, le.mindrop, le.multiplier_min,"
+			" de.min_expansion, de.max_expansion, de.content_flags, de.content_flags_disabled,"
+			" ld.min_expansion, ld.max_expansion, ld.content_flags, ld.content_flags_disabled,"
+			" lt.min_expansion, lt.max_expansion, lt.content_flags, lt.content_flags_disabled"
+			" FROM lootdrop_entries de"
+			" JOIN loottable_entries le ON le.lootdrop_id = de.lootdrop_id"
+			" JOIN lootdrop ld ON ld.id = de.lootdrop_id"
+			" JOIN loottable lt ON lt.id = le.loottable_id"
+			" JOIN npc_types n ON n.loottable_id = le.loottable_id"
+			" WHERE de.item_id IN ({})"
+			" ORDER BY n.id, de.item_id, de.lootdrop_id, le.loottable_id", id_list));
+		if (!result.Success()) {
+			error = fmt::format("loot source discovery failed: {}", result.ErrorMessage());
+			return false;
+		}
+		for (auto row = result.begin(); row != result.end(); ++row) {
+			auto num = [](const char* value) { return value ? strtoul(value, nullptr, 10) : 0u; };
+			EQ::PlannerLootSourcePath path;
+			path.npc_type_id = num(row[0]);
+			path.item_id = num(row[5]);
+			path.lootdrop_id = num(row[6]);
+			path.chance = row[7] ? atof(row[7]) : 0.0;
+			path.loottable_id = num(row[8]);
+			path.probability = static_cast<uint8>(num(row[9]));
+			path.droplimit = static_cast<uint8>(num(row[10]));
+			path.mindrop = static_cast<uint8>(num(row[11]));
+			path.multiplier_min = static_cast<uint8>(num(row[12]));
+
+			// Production content filtering: zone loads lootdrop and
+			// lootdrop_entries through ContentFilterCriteria and checks the
+			// loottable flags in NPC::AddLootTable. All three must pass.
+			auto passes = [&](int base) {
+				ContentFlags flags;
+				flags.min_expansion = static_cast<int16>(row[base] ? atoi(row[base]) : -1);
+				flags.max_expansion = static_cast<int16>(row[base + 1] ? atoi(row[base + 1]) : -1);
+				flags.content_flags = row[base + 2] ? row[base + 2] : "";
+				flags.content_flags_disabled = row[base + 3] ? row[base + 3] : "";
+				return WorldContentService::Instance()->DoesPassContentFiltering(flags);
+			};
+			path.content_ok = passes(13) && passes(17) && passes(21);
+
+			paths.push_back(path);
+			discovered_npcs.insert(path.npc_type_id);
+			if (!npc_names.count(path.npc_type_id)) {
+				npc_names[path.npc_type_id] = row[1] ? row[1] : "";
+				npc_levels[path.npc_type_id] = static_cast<uint8>(num(row[2]));
+				npc_raid[path.npc_type_id] = num(row[3]) != 0;
+				npc_rare[path.npc_type_id] = num(row[4]) != 0;
+			}
+		}
+	}
+
+	// Known spawn zones for discovered NPC types (review context only: an NPC
+	// type may be shared across zones, and the pair applies wherever that NPC
+	// type uses the matching ordinary drop).
+	std::vector<uint32> npc_list(discovered_npcs.begin(), discovered_npcs.end());
+	std::map<uint32, std::vector<std::string>> npc_zones;
+	for (size_t i = 0; i < npc_list.size(); i += 500) {
+		const size_t end = std::min(npc_list.size(), i + 500);
+		auto result = database.QueryDatabase(fmt::format(
+			"SELECT DISTINCT se.npcID, s2.zone FROM spawnentry se"
+			" JOIN spawn2 s2 ON s2.spawngroupID = se.spawngroupID AND s2.enabled = 1"
+			" WHERE se.npcID IN ({})", JoinIds(std::vector<uint32>(npc_list.begin() + i, npc_list.begin() + end))));
+		if (!result.Success()) {
+			error = fmt::format("spawn zone query failed: {}", result.ErrorMessage());
+			return false;
+		}
+		for (auto row = result.begin(); row != result.end(); ++row) {
+			uint32 npc_id = row[0] ? strtoul(row[0], nullptr, 10) : 0;
+			std::string zone = row[1] ? row[1] : "";
+			auto& zones = npc_zones[npc_id];
+			if (std::find(zones.begin(), zones.end(), zone) == zones.end()) {
+				zones.push_back(zone);
+			}
+		}
+	}
+	for (auto& [npc_id, zones] : npc_zones) {
+		std::sort(zones.begin(), zones.end());
+	}
+
+	// Optional operator profiles (exact npc keys; nothing auto-approved).
+	EQ::PlannerPairContext context;
+	context.npc_names = std::move(npc_names);
+	context.npc_levels = std::move(npc_levels);
+	context.npc_raid_targets = std::move(npc_raid);
+	context.npc_rare_spawns = std::move(npc_rare);
+	context.npc_spawn_zones = std::move(npc_zones);
+	for (const auto& row : data.eligibility) {
+		context.item_groups[row.item_id] = row.template_group;
+		context.item_grants[row.item_id] = row.allow_new_grants;
+		std::vector<uint8> tiers_for_item;
+		for (uint8 tier = 1; tier <= 2; ++tier) {
+			if (catalog->HasDefinition(row.item_id, tier)) {
+				tiers_for_item.push_back(tier);
+			}
+		}
+		context.item_tiers[row.item_id] = tiers_for_item;
+		if (const auto* base = data.lookup(row.item_id)) {
+			context.item_names[row.item_id] = base->Name;
+			context.item_lore_markers[row.item_id] = base->Lore[0];
+		}
+	}
+	context.tier_grants = data.tier_grants;
+	for (const auto& rule : data.rules) {
+		context.rules[{ rule.npc_type_id, rule.item_id }] = rule;
+	}
+
+	// Profiles fingerprint and expansion.
+	{
+		EQ::PlannerDigestState digest;
+		if (!opts.npc_profiles_file.empty()) {
+			std::string text;
+			if (!ReadWholeFile(opts.npc_profiles_file, text)) {
+				error = fmt::format("cannot open npc profiles file {}", opts.npc_profiles_file);
+				return false;
+			}
+			std::vector<EQ::PlannerNpcProfileRow> rows;
+			std::vector<std::string> errors;
+			if (!EQ::ParsePlannerNpcProfilesCsv(text, rows, errors)) {
+				error = fmt::format("invalid npc profiles file: {}", errors.empty() ? std::string("parse failed") : errors.front());
+				return false;
+			}
+			for (const auto& row : rows) {
+				context.npc_profiles[row.npc_type_id] = row.profile;
+				digest.writer.U32(row.npc_type_id);
+				digest.writer.Str(row.profile.c_str());
+			}
+		}
+		if (!opts.profile_rates_file.empty()) {
+			std::string text;
+			if (!ReadWholeFile(opts.profile_rates_file, text)) {
+				error = fmt::format("cannot open profile rates file {}", opts.profile_rates_file);
+				return false;
+			}
+			std::vector<EQ::PlannerNpcProfileRateRow> rows;
+			std::vector<std::string> errors;
+			if (!EQ::ParsePlannerNpcProfileRatesCsv(text, rows, errors)) {
+				error = fmt::format("invalid profile rates file: {}", errors.empty() ? std::string("parse failed") : errors.front());
+				return false;
+			}
+			for (const auto& row : rows) {
+				context.profile_rates[row.profile] = { row.heroic_bp, row.legendary_bp };
+				digest.writer.Str(row.profile.c_str());
+				digest.writer.U32(row.heroic_bp);
+				digest.writer.U32(row.legendary_bp);
+			}
+			// A profile assigned to an NPC without rates is unsupported.
+			for (const auto& [npc_id, profile] : context.npc_profiles) {
+				if (!context.profile_rates.count(profile)) {
+					error = fmt::format("npc {} uses profile '{}' which has no rate entry", npc_id, profile);
+					return false;
+				}
+			}
+		}
+		data.profiles_fingerprint = digest.Finish();
+	}
+
+	data.pairs = EQ::AggregatePlannerLootPairs(std::move(paths), context);
+
+	// Component fingerprints for the plan.
+	{
+		EQ::PlannerDigestState digest;
+		ForEachItem(data.lookup, std::min(data.max_key, 32767u), [&](uint32 id, const EQ::ItemData& item) {
+			digest.Add(item);
+		});
+		data.base_digest = digest.Finish();
+	}
+	{
+		EQ::PlannerDigestState digest;
+		digest.writer.I32(WorldContentService::Instance()->GetCurrentExpansion());
+		for (const auto& flag : WorldContentService::Instance()->GetContentFlagsEnabled()) {
+			digest.writer.Str(flag.c_str());
+		}
+		for (const auto& flag : WorldContentService::Instance()->GetContentFlagsDisabled()) {
+			digest.writer.Str(flag.c_str());
+		}
+		data.content_fingerprint = digest.Finish();
+	}
+	{
+		EQ::PlannerDigestState digest;
+		for (const auto& pair : data.pairs) {
+			for (const auto& path : pair.paths) {
+				digest.writer.U32(path.npc_type_id);
+				digest.writer.U32(path.item_id);
+				digest.writer.U32(path.lootdrop_id);
+				digest.writer.U32(path.loottable_id);
+				digest.writer.I32(static_cast<int32>(path.chance * 1000.0));
+				digest.writer.U8(path.probability);
+				digest.writer.U8(path.droplimit);
+				digest.writer.U8(path.mindrop);
+				digest.writer.U8(path.multiplier_min);
+				digest.writer.U8(path.content_ok ? 1 : 0);
+			}
+		}
+		data.source_fingerprint = digest.Finish();
+	}
+	{
+		// Rules fingerprint: the production ruleset fingerprint when the live
+		// ruleset validates; otherwise a raw canonical digest plus a warning
+		// (an invalid Phase 4 ruleset disables automatic rolls zone-wide).
+		std::unique_ptr<EQ::ItemTierLootRules> built;
+		std::string rules_error;
+		if (EQ::ItemTierLootRules::Build(data.rules, *catalog, built, rules_error)) {
+			data.rules_fingerprint = built->Fingerprint();
+		} else {
+			data.warnings.push_back(fmt::format("live item_tier_loot_rules is invalid: {}", rules_error));
+			EQ::PlannerDigestState digest;
+			for (const auto& rule : data.rules) {
+				digest.writer.U32(rule.npc_type_id);
+				digest.writer.U32(rule.item_id);
+				digest.writer.U32(rule.heroic_bp);
+				digest.writer.U32(rule.legendary_bp);
+				digest.writer.U8(rule.enabled ? 1 : 0);
+			}
+			data.rules_fingerprint = digest.Finish();
+		}
+	}
+	{
+		EQ::PlannerDigestState digest;
+		digest.writer.Str(data.catalog_fingerprint.c_str());
+		digest.writer.Str(data.base_digest.c_str());
+		digest.writer.Str(data.content_fingerprint.c_str());
+		digest.writer.Str(data.source_fingerprint.c_str());
+		digest.writer.Str(data.rules_fingerprint.c_str());
+		digest.writer.Str(data.profiles_fingerprint.c_str());
+		data.fingerprint = digest.Finish();
+	}
+	return true;
+}
+
+std::string SourceIdsForPair(const EQ::PlannerNpcPair& pair)
+{
+	std::string out;
+	size_t shown = 0;
+	for (const auto& path : pair.paths) {
+		if (shown++ >= 20) {
+			out += fmt::format(";+{} more", pair.paths.size() - shown);
+			break;
+		}
+		if (!out.empty()) out += ";";
+		out += fmt::format("{}:{}", path.lootdrop_id, path.loottable_id);
+	}
+	return out;
+}
+
+std::string PairCsvRow(const EQ::PlannerNpcPair& pair)
+{
+	std::string zones;
+	for (size_t i = 0; i < pair.spawn_zones.size() && i < 8; ++i) {
+		if (!zones.empty()) zones += ";";
+		zones += pair.spawn_zones[i];
+	}
+	if (pair.spawn_zones.size() > 8) {
+		zones += fmt::format(";+{} more", pair.spawn_zones.size() - 8);
+	}
+	std::string tiers;
+	for (uint8 tier : pair.available_tiers) {
+		if (!tiers.empty()) tiers += ";";
+		tiers += std::to_string(static_cast<unsigned>(tier));
+	}
+	return fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+		pair.npc_type_id,
+		EQ::EscapeCsvField(pair.npc_name).c_str(),
+		pair.npc_level,
+		pair.raid_target ? 1 : 0,
+		pair.rare_spawn ? 1 : 0,
+		EQ::EscapeCsvField(zones).c_str(),
+		pair.has_live_spawn ? 1 : 0,
+		pair.item_id,
+		EQ::EscapeCsvField(pair.item_name).c_str(),
+		EQ::EscapeCsvField(pair.template_group).c_str(),
+		pair.lore_marker ? pair.lore_marker : '-',
+		EQ::EscapeCsvField(tiers).c_str(),
+		pair.enrolled ? 1 : 0,
+		pair.item_grants_enabled ? 1 : 0,
+		pair.path_count,
+		pair.verified_count,
+		pair.conditional_count,
+		pair.zero_chance_count,
+		pair.content_restricted_count,
+		EQ::PlannerLootPathStatusName(pair.status),
+		EQ::EscapeCsvField(SourceIdsForPair(pair)).c_str(),
+		pair.has_rule ? 1 : 0,
+		pair.rule_enabled ? 1 : 0,
+		pair.rule_heroic_bp,
+		pair.rule_legendary_bp,
+		pair.effective.normal,
+		pair.effective.heroic,
+		pair.effective.legendary,
+		EQ::EscapeCsvField(pair.profile).c_str(),
+		pair.proposed_heroic_bp,
+		pair.proposed_legendary_bp);
+}
+
+int RunLootScan(const Options& opts)
+{
+	auto start = std::chrono::steady_clock::now();
+	SharedDatabase database;
+	if (!ConnectDatabase(opts, database)) {
+		return 1;
+	}
+	LootScanData data;
+	std::string error;
+	if (!CollectLootScanData(opts, database, data, error)) {
+		fmt::print(stderr, "error: loot scan failed: {}\n", error);
+		return 1;
+	}
+	for (const auto& warning : data.warnings) {
+		fmt::print(stderr, "warning: {}\n", warning);
+	}
+
+	// --- pair CSV -------------------------------------------------------------
+	{
+		std::ofstream csv(opts.out_dir + "/loot_scan.csv");
+		if (!csv) {
+			fmt::print(stderr, "error: cannot write {}/loot_scan.csv\n", opts.out_dir);
+			return 1;
+		}
+		csv << "npc_type_id,npc_name,npc_level,raid_target,rare_spawn,spawn_zones,has_live_spawn,"
+		    << "item_id,item_name,template_group,lore,available_tiers,enrolled,item_grants_enabled,"
+		    << "path_count,verified_paths,conditional_paths,zero_chance_paths,content_restricted_paths,status,"
+		    << "source_ids,has_rule,rule_enabled,rule_heroic_bp,rule_legendary_bp,"
+		    << "eff_normal,eff_heroic,eff_legendary,profile,proposed_heroic_bp,proposed_legendary_bp\n";
+		for (const auto& pair : data.pairs) {
+			csv << PairCsvRow(pair);
+		}
+	}
+
+	// --- reviewed pairs template ------------------------------------------------
+	// Every discovered pair gets a row; profile expansion pre-fills rates for
+	// verified pairs only. approved and enable_item_grants always start at 0:
+	// nothing is auto-approved.
+	{
+		std::ofstream template_csv(opts.out_dir + "/reviewed_pairs_template.csv");
+		if (!template_csv) {
+			fmt::print(stderr, "error: cannot write {}/reviewed_pairs_template.csv\n", opts.out_dir);
+			return 1;
+		}
+		template_csv << "npc_type_id,item_id,heroic_bp,legendary_bp,approved,enable_item_grants,"
+		             << "profile,npc_name,item_name,status\n";
+		for (const auto& pair : data.pairs) {
+			template_csv << fmt::format("{},{},{},{},0,0,{},{},{},{}\n",
+				pair.npc_type_id, pair.item_id,
+				pair.proposed_heroic_bp, pair.proposed_legendary_bp,
+				EQ::EscapeCsvField(pair.profile).c_str(),
+				EQ::EscapeCsvField(pair.item_name + " @" + pair.npc_name).c_str(),
+				EQ::EscapeCsvField("pair #" + std::to_string(pair.item_id)).c_str(),
+				EQ::PlannerLootPathStatusName(pair.status));
+		}
+	}
+
+	// --- summary -----------------------------------------------------------------
+	{
+		std::set<uint32> unique_npcs;
+		std::set<uint32> unique_items;
+		std::map<std::string, uint32> status_counts;
+		std::map<std::string, uint32> rule_state_counts;
+		uint32 with_live_spawn = 0;
+		uint32 effective_rule_pairs = 0;
+		uint32 raid_pairs = 0;
+		uint32 rare_pairs = 0;
+		for (const auto& pair : data.pairs) {
+			unique_npcs.insert(pair.npc_type_id);
+			unique_items.insert(pair.item_id);
+			status_counts[EQ::PlannerLootPathStatusName(pair.status)]++;
+			rule_state_counts[pair.has_rule ? (pair.rule_enabled ? "enabled" : "disabled") : "none"]++;
+			if (pair.has_live_spawn) with_live_spawn++;
+			if (pair.has_rule && pair.rule_enabled &&
+				(pair.effective.heroic > 0 || pair.effective.legendary > 0)) {
+				effective_rule_pairs++;
+			}
+			if (pair.raid_target) raid_pairs++;
+			if (pair.rare_spawn) rare_pairs++;
+		}
+		// Enrolled items with no static loot source at all (unlinked items).
+		std::set<uint32> items_with_paths;
+		for (const auto& pair : data.pairs) {
+			items_with_paths.insert(pair.item_id);
+		}
+		std::vector<uint32> unlinked_items;
+		for (const auto& row : data.eligibility) {
+			if (!items_with_paths.count(row.item_id)) {
+				unlinked_items.push_back(row.item_id);
+			}
+		}
+		// Rules without any current static source (flagged, never deleted).
+		std::set<std::pair<uint32, uint32>> pair_keys;
+		for (const auto& pair : data.pairs) {
+			pair_keys.insert({ pair.npc_type_id, pair.item_id });
+		}
+		std::vector<EQ::ItemTierLootRule> sourceless_rules;
+		for (const auto& rule : data.rules) {
+			if (!pair_keys.count({ rule.npc_type_id, rule.item_id })) {
+				sourceless_rules.push_back(rule);
+			}
+		}
+		uint32 enabled_rules = 0;
+		for (const auto& rule : data.rules) {
+			if (rule.enabled) enabled_rules++;
+		}
+
+		std::ofstream summary(opts.out_dir + "/loot_scan_summary.txt");
+		if (!summary) {
+			fmt::print(stderr, "error: cannot write {}/loot_scan_summary.txt\n", opts.out_dir);
+			return 1;
+		}
+		summary << "HEROIC_PHASE6C loot scan summary\n";
+		summary << fmt::format("catalog fingerprint: {}\n", data.catalog_fingerprint);
+		summary << fmt::format("base digest: {}\n", data.base_digest);
+		summary << fmt::format("content fingerprint: {}\n", data.content_fingerprint);
+		summary << fmt::format("source fingerprint: {}\n", data.source_fingerprint);
+		summary << fmt::format("rules fingerprint: {}\n", data.rules_fingerprint);
+		summary << fmt::format("profiles fingerprint: {}\n", data.profiles_fingerprint);
+		summary << fmt::format("plan fingerprint: {}\n", data.fingerprint);
+		for (const auto& warning : data.warnings) {
+			summary << fmt::format("warning: {}\n", warning);
+		}
+		summary << fmt::format("enrolled items: {}\n", data.eligibility.size());
+		summary << fmt::format("items with static loot sources: {}\n", items_with_paths.size());
+		summary << fmt::format("enrolled items without any static source (unlinked): {}\n", unlinked_items.size());
+		for (size_t i = 0; i < unlinked_items.size() && i < 20; ++i) {
+			summary << fmt::format("  unlinked item {}\n", unlinked_items[i]);
+		}
+		summary << fmt::format("unique NPC types with sources: {}\n", unique_npcs.size());
+		summary << fmt::format("unique items with sources: {}\n", unique_items.size());
+		summary << fmt::format("candidate pairs (one per exact npc/item): {}\n", data.pairs.size());
+		summary << "pair status counts:\n";
+		for (const auto& [status, count] : status_counts) {
+			summary << fmt::format("  {:18} {}\n", status, count);
+		}
+		summary << "rule state counts:\n";
+		for (const auto& [state, count] : rule_state_counts) {
+			summary << fmt::format("  {:10} {}\n", state, count);
+		}
+		summary << fmt::format("live Phase 4 rules: {} (enabled {})\n", data.rules.size(), enabled_rules);
+		summary << fmt::format("pairs whose enabled rule is effective (rates > 0 under current grants): {}\n",
+			effective_rule_pairs);
+		summary << fmt::format("rules without any current static source (flagged, not deleted): {}\n",
+			sourceless_rules.size());
+		for (const auto& rule : sourceless_rules) {
+			summary << fmt::format("  sourceless rule ({}, {}) {}:{} bp enabled={}\n",
+				rule.npc_type_id, rule.item_id, rule.heroic_bp, rule.legendary_bp, rule.enabled ? 1 : 0);
+		}
+		// Potential sources vs actual live spawns: static discovery counts NPC
+		// types, not spawns; an NPC type may be shared across zones.
+		summary << fmt::format("pairs with a known live spawn zone: {} (potential static sources, not spawn counts)\n",
+			with_live_spawn);
+		summary << fmt::format("pairs on raid_target NPCs: {} (unset flags are not read as 'regular')\n", raid_pairs);
+		summary << fmt::format("pairs on rare_spawn NPCs: {}\n", rare_pairs);
+		summary << "note: an NPC type may be shared across zones; a pair applies wherever that NPC type\n"
+		         << "      uses the matching ordinary drop. Spawn zones shown are review context only.\n";
+		summary << fmt::format("elapsed: {} ms\n",
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+	}
+
+	// --- plan (machine-readable) --------------------------------------------------
+	{
+		nlohmann::json plan;
+		plan["schema"] = "heroic_phase6c/1";
+		plan["fingerprint"] = data.fingerprint;
+		plan["components"] = {
+			{ "catalog", data.catalog_fingerprint },
+			{ "base_digest", data.base_digest },
+			{ "content", data.content_fingerprint },
+			{ "source", data.source_fingerprint },
+			{ "rules", data.rules_fingerprint },
+			{ "profiles", data.profiles_fingerprint },
+		};
+		nlohmann::json pairs = nlohmann::json::array();
+		for (const auto& pair : data.pairs) {
+			pairs.push_back({
+				{ "npc_type_id", pair.npc_type_id },
+				{ "item_id", pair.item_id },
+				{ "npc_name", pair.npc_name },
+				{ "item_name", pair.item_name },
+				{ "status", EQ::PlannerLootPathStatusName(pair.status) },
+				{ "path_count", pair.path_count },
+				{ "verified_count", pair.verified_count },
+				{ "conditional_count", pair.conditional_count },
+				{ "zero_chance_count", pair.zero_chance_count },
+				{ "content_restricted_count", pair.content_restricted_count },
+				{ "auto_suggest", pair.auto_suggest },
+				{ "has_live_spawn", pair.has_live_spawn },
+				{ "has_rule", pair.has_rule },
+				{ "rule_enabled", pair.rule_enabled },
+				{ "rule_heroic_bp", pair.rule_heroic_bp },
+				{ "rule_legendary_bp", pair.rule_legendary_bp },
+				{ "profile", pair.profile },
+				{ "proposed_heroic_bp", pair.proposed_heroic_bp },
+				{ "proposed_legendary_bp", pair.proposed_legendary_bp },
+			});
+		}
+		plan["pairs"] = pairs;
+		std::ofstream out(opts.out_dir + "/loot_plan.json");
+		if (!out) {
+			fmt::print(stderr, "error: cannot write {}/loot_plan.json\n", opts.out_dir);
+			return 1;
+		}
+		out << plan.dump(2) << "\n";
+	}
+
+	auto elapsed = std::chrono::steady_clock::now() - start;
+	{
+		std::set<uint32> unique_npcs;
+		std::set<uint32> unique_items;
+		for (const auto& pair : data.pairs) {
+			unique_npcs.insert(pair.npc_type_id);
+			unique_items.insert(pair.item_id);
+		}
+		fmt::print("loot scan complete: {} pairs ({} unique npcs, {} unique items)\n",
+			data.pairs.size(), unique_npcs.size(), unique_items.size());
+	}
+	fmt::print("plan fingerprint: {}\n", data.fingerprint);
+	fmt::print("outputs: {}/loot_scan.csv, {}/loot_scan_summary.txt, {}/loot_plan.json, {}/reviewed_pairs_template.csv\n",
+		opts.out_dir, opts.out_dir, opts.out_dir, opts.out_dir);
+	fmt::print("elapsed: {} ms\n", std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// loot-export (6C): reviewed pairs -> guarded staged/activated SQL files.
+// ---------------------------------------------------------------------------
+
+int RunLootExport(const Options& opts)
+{
+	if (opts.plan_file.empty() || opts.reviewed_file.empty()) {
+		fmt::print(stderr, "error: loot-export requires --plan FILE and --reviewed FILE\n");
+		return 2;
+	}
+
+	// Parse the scan plan.
+	nlohmann::json plan;
+	{
+		std::ifstream in(opts.plan_file);
+		if (!in) {
+			fmt::print(stderr, "error: cannot open plan file {}\n", opts.plan_file);
+			return 1;
+		}
+		try {
+			plan = nlohmann::json::parse(in);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "error: plan file {} is not valid JSON: {}\n", opts.plan_file, e.what());
+			return 1;
+		}
+	}
+	const std::string plan_schema = plan.value("schema", "");
+	const std::string plan_fingerprint = plan.value("fingerprint", "");
+
+	// Parse the reviewed pairs CSV (strict).
+	std::vector<EQ::PlannerReviewedPairRow> reviewed;
+	{
+		std::string text;
+		if (!ReadWholeFile(opts.reviewed_file, text)) {
+			fmt::print(stderr, "error: cannot open reviewed file {}\n", opts.reviewed_file);
+			return 1;
+		}
+		std::vector<std::string> errors;
+		if (!EQ::ParsePlannerReviewedPairsCsv(text, reviewed, errors)) {
+			fmt::print(stderr, "error: invalid reviewed file:\n");
+			for (const auto& error : errors) {
+				fmt::print(stderr, "  {}\n", error);
+			}
+			return 1;
+		}
+	}
+
+	SharedDatabase database;
+	if (!ConnectDatabase(opts, database)) {
+		return 1;
+	}
+	LootScanData data;
+	std::string error;
+	if (!CollectLootScanData(opts, database, data, error)) {
+		fmt::print(stderr, "error: loot export re-scan failed: {}\n", error);
+		return 1;
+	}
+	for (const auto& warning : data.warnings) {
+		fmt::print(stderr, "warning: {}\n", warning);
+	}
+
+	// Reconstruct plan pairs (membership validation only; live data is
+	// authoritative for everything else).
+	std::vector<EQ::PlannerNpcPair> plan_pairs;
+	if (plan.contains("pairs") && plan["pairs"].is_array()) {
+		for (const auto& entry : plan["pairs"]) {
+			EQ::PlannerNpcPair pair;
+			pair.npc_type_id = entry.value("npc_type_id", 0u);
+			pair.item_id = entry.value("item_id", 0u);
+			plan_pairs.push_back(pair);
+		}
+	}
+
+	EQ::PlannerLootExportRequest request;
+	request.plan_schema = plan_schema;
+	request.plan_fingerprint = plan_fingerprint;
+	request.live_fingerprint = data.fingerprint;
+	request.plan_pairs = plan_pairs;
+	request.live_pairs = data.pairs;
+	request.reviewed = reviewed;
+	request.live_rules = data.rules;
+	request.live_item_grants = data.item_grants;
+	request.tier_grants = data.tier_grants;
+	request.tiers = data.tiers;
+	request.live_eligibility = data.eligibility;
+	request.live_modifiers = data.modifiers;
+	request.live_overrides = data.overrides;
+	request.lookup = data.lookup;
+
+	auto result = EQ::GeneratePlannerLootExportSql(request);
+	if (!result.ok) {
+		fmt::print(stderr, "loot export refused: {}\n", result.error);
+		for (const auto& failure : result.failures) {
+			fmt::print(stderr, "  {}\n", failure);
+		}
+		for (const auto& blocked : result.blocked_items) {
+			fmt::print(stderr, "  {}\n", blocked);
+		}
+		return 1;
+	}
+
+	// Write the file set. Nothing is applied to the database.
+	auto write = [&](const char* name, const std::string& content) {
+		std::ofstream out(opts.out_dir + "/" + name);
+		if (!out) {
+			fmt::print(stderr, "error: cannot write {}/{}\n", opts.out_dir, name);
+			exit(1);
+		}
+		out << content;
+	};
+	write("preflight.sql", result.preflight_sql);
+	write("stage.sql", result.stage_sql);
+	write("activate.sql", result.activate_sql);
+	write("postflight.sql", result.postflight_sql);
+	write("rollback.sql", result.rollback_sql);
+	write("manifest.json", result.manifest_json);
+	write("diff.txt", result.diff_text);
+
+	// Report counts from the generated manifest (authoritative).
+	size_t new_pairs = 0;
+	try {
+		new_pairs = nlohmann::json::parse(result.manifest_json)["counts"]["new_pairs"].get<size_t>();
+	} catch (const std::exception&) {
+		new_pairs = 0;
+	}
+	fmt::print("loot export generated: preflight.sql, stage.sql, activate.sql, postflight.sql, rollback.sql, manifest.json, diff.txt\n");
+	fmt::print("new pairs: {} unchanged: {} skipped: {} not approved: {}\n",
+		new_pairs, result.unchanged.size(), result.skipped.size(), result.not_approved.size());
+	for (const auto& line : result.unchanged) {
+		fmt::print("  = {}\n", line);
+	}
+	for (const auto& line : result.skipped) {
+		fmt::print("  ! {}\n", line);
+	}
+	fmt::print("NOTE: files are generated only; nothing was applied to the database.\n");
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// loot-verify: SELECT-only comparison of a manifest against live rows.
+// ---------------------------------------------------------------------------
+
+int RunLootVerify(const Options& opts)
+{
+	if (opts.manifest_file.empty()) {
+		fmt::print(stderr, "error: loot-verify requires --manifest FILE\n");
+		return 2;
+	}
+	if (opts.expect != "staged" && opts.expect != "active") {
+		fmt::print(stderr, "error: loot-verify requires --expect staged|active\n");
+		return 2;
+	}
+
+	nlohmann::json manifest;
+	{
+		std::ifstream in(opts.manifest_file);
+		if (!in) {
+			fmt::print(stderr, "error: cannot open manifest {}\n", opts.manifest_file);
+			return 1;
+		}
+		try {
+			manifest = nlohmann::json::parse(in);
+		} catch (const std::exception& e) {
+			fmt::print(stderr, "error: manifest {} is not valid JSON: {}\n", opts.manifest_file, e.what());
+			return 1;
+		}
+	}
+	if (manifest.value("schema", "") != "heroic_phase6c_manifest/1") {
+		fmt::print(stderr, "error: unsupported manifest schema\n");
+		return 1;
+	}
+
+	EQ::PlannerLootVerifyRequest request;
+	request.expect = opts.expect;
+	std::vector<std::pair<uint32, uint32>> pair_keys;
+	std::vector<uint32> item_ids;
+	// Refuse empty or malformed manifests before touching the database: a
+	// vacuous verification (zero pairs checked) must never report success.
+	if (!manifest.contains("pairs") || !manifest["pairs"].is_array()) {
+		fmt::print(stderr, "error: manifest {} has no pairs array\n", opts.manifest_file);
+		return 1;
+	}
+	if (manifest["pairs"].empty()) {
+		fmt::print(stderr, "error: manifest {} contains zero pairs; refusing to verify nothing\n",
+		          opts.manifest_file);
+		return 1;
+	}
+	static const char* kPairFields[] = { "npc_type_id", "item_id", "heroic_bp", "legendary_bp",
+	                                     "original_item_grant", "item_grant_flip" };
+	for (size_t idx = 0; idx < manifest["pairs"].size(); ++idx) {
+		const auto& entry = manifest["pairs"][idx];
+		if (!entry.is_object()) {
+			fmt::print(stderr, "error: manifest pair [{}] is not an object\n", idx);
+			return 1;
+		}
+		for (const char* field : kPairFields) {
+			if (!entry.contains(field)) {
+				fmt::print(stderr, "error: manifest pair [{}] is missing field '{}'\n", idx, field);
+				return 1;
+			}
+		}
+		EQ::PlannerLootVerifyRequest::ManifestPair pair;
+		for (const char* field : { "npc_type_id", "item_id", "heroic_bp", "legendary_bp" }) {
+			if (!entry[field].is_number_integer() || entry[field].get<int64>() < 0) {
+				fmt::print(stderr, "error: manifest pair [{}] field '{}' must be a non-negative integer\n", idx, field);
+				return 1;
+			}
+		}
+		pair.npc_type_id = entry["npc_type_id"].get<uint32>();
+		pair.item_id = entry["item_id"].get<uint32>();
+		pair.heroic_bp = entry["heroic_bp"].get<uint32>();
+		pair.legendary_bp = entry["legendary_bp"].get<uint32>();
+		if (!entry["original_item_grant"].is_number_integer() ||
+		    entry["original_item_grant"].get<int64>() < 0 || entry["original_item_grant"].get<int64>() > 1) {
+			fmt::print(stderr, "error: manifest pair [{}] field 'original_item_grant' must be 0 or 1\n", idx);
+			return 1;
+		}
+		pair.original_item_grant = static_cast<uint8>(entry["original_item_grant"].get<int64>());
+		if (!entry["item_grant_flip"].is_boolean()) {
+			fmt::print(stderr, "error: manifest pair [{}] field 'item_grant_flip' must be a boolean\n", idx);
+			return 1;
+		}
+		pair.item_grant_flip = entry["item_grant_flip"].get<bool>();
+		if (pair.npc_type_id == 0 || pair.item_id == 0 || pair.item_id > 32767 ||
+		    pair.heroic_bp + pair.legendary_bp > 10000) {
+			fmt::print(stderr, "error: manifest pair [{}] has out-of-range values\n", idx);
+			return 1;
+		}
+		request.pairs.push_back(pair);
+		pair_keys.emplace_back(pair.npc_type_id, pair.item_id);
+		item_ids.push_back(pair.item_id);
+	}
+	std::sort(item_ids.begin(), item_ids.end());
+	item_ids.erase(std::unique(item_ids.begin(), item_ids.end()), item_ids.end());
+
+	SharedDatabase database;
+	if (!ConnectDatabase(opts, database)) {
+		return 1;
+	}
+
+	// Live rules for the manifest pairs (chunked IN lists).
+	for (size_t i = 0; i < pair_keys.size(); i += 200) {
+		std::string tuples;
+		for (size_t j = i; j < std::min(pair_keys.size(), i + 200); ++j) {
+			if (!tuples.empty()) tuples += ",";
+			tuples += fmt::format("({}, {})", pair_keys[j].first, pair_keys[j].second);
+		}
+		auto result = database.QueryDatabase(fmt::format(
+			"SELECT npc_type_id, item_id, heroic_bp, legendary_bp, enabled"
+			" FROM item_tier_loot_rules WHERE (npc_type_id, item_id) IN ({})", tuples));
+		if (!result.Success()) {
+			fmt::print(stderr, "error: rule query failed: {}\n", result.ErrorMessage());
+			return 1;
+		}
+		for (auto row = result.begin(); row != result.end(); ++row) {
+			EQ::ItemTierLootRule rule;
+			rule.npc_type_id = row[0] ? strtoul(row[0], nullptr, 10) : 0;
+			rule.item_id = row[1] ? strtoul(row[1], nullptr, 10) : 0;
+			rule.heroic_bp = row[2] ? strtoul(row[2], nullptr, 10) : 0;
+			rule.legendary_bp = row[3] ? strtoul(row[3], nullptr, 10) : 0;
+			rule.enabled = row[4] ? atoi(row[4]) != 0 : false;
+			request.live_rules[{ rule.npc_type_id, rule.item_id }] = rule;
+		}
+	}
+
+	// Live item grant flags.
+	if (!item_ids.empty()) {
+		auto result = database.QueryDatabase(fmt::format(
+			"SELECT item_id, allow_new_grants FROM item_tier_eligibility WHERE item_id IN ({})",
+			JoinIds(item_ids)));
+		if (!result.Success()) {
+			fmt::print(stderr, "error: eligibility query failed: {}\n", result.ErrorMessage());
+			return 1;
+		}
+		for (auto row = result.begin(); row != result.end(); ++row) {
+			uint32 item_id = row[0] ? strtoul(row[0], nullptr, 10) : 0;
+			request.live_item_grants[item_id] = row[1] ? atoi(row[1]) != 0 : false;
+		}
+	}
+
+	auto verify = EQ::VerifyPlannerLootBatch(request);
+	if (!verify.ok) {
+		fmt::print(stderr, "loot verify FAILED ({} mismatch(es), expect={}):\n",
+			verify.mismatches.size(), opts.expect);
+		for (const auto& mismatch : verify.mismatches) {
+			fmt::print(stderr, "  {}\n", mismatch);
+		}
+		return 1;
+	}
+	fmt::print("loot verify OK: {} pair(s) match expect={} (database state only; process reloads not checked)\n",
+		request.pairs.size(), opts.expect);
+	return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv)
 {
 	RegisterExecutablePlatform(ExePlatformClientImport);
 	LogSys.LoadLogSettingsDefaults();
-	PathManager::Instance()->Init();
 
 	std::string command;
 	Options opts;
@@ -985,13 +1935,25 @@ int main(int argc, char** argv)
 		return 2;
 	}
 
-	if (command == "scan" || command == "export") {
+	// Load an explicit --config before PathManager::Init so the singleton is
+	// seeded from it (Init's default load would otherwise win and the flag
+	// would be silently ignored).
+	if (!opts.config_path.empty() && !EQEmuConfig::LoadConfig(opts.config_path)) {
+		fmt::print(stderr, "error: unable to load configuration file\n");
+		return 1;
+	}
+	PathManager::Instance()->Init();
+
+	if (command == "scan" || command == "export" || command == "loot-scan" || command == "loot-export") {
 		std::error_code ec;
 		std::filesystem::create_directories(opts.out_dir, ec);
 	}
 
 	if (command == "scan") return RunScan(opts);
 	if (command == "export") return RunExport(opts);
+	if (command == "loot-scan") return RunLootScan(opts);
+	if (command == "loot-export") return RunLootExport(opts);
+	if (command == "loot-verify") return RunLootVerify(opts);
 	if (command == "validate-config") return RunValidateConfig(opts);
 
 	fmt::print(stderr, "error: unknown command '{}'\n", command);

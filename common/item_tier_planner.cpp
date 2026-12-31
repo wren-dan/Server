@@ -16,12 +16,18 @@
 #include "types.h" // strcasecmp mapping for Windows (repo portability path)
 
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <map>
+#include <set>
+#include <sstream>
 #include <string.h>
 #ifndef _WINDOWS
 #include <strings.h> // POSIX declaration of strcasecmp
 #endif
 #include <fmt/format.h>
+
+#include "json/json.hpp" // nlohmann::json for the loot manifest (header-only)
 
 namespace EQ {
 
@@ -825,6 +831,1151 @@ PlannerExportResult GeneratePlannerExportSql(const PlannerExportRequest& request
 		JoinCsvIds(new_ids), JoinCsvIds(new_ids), JoinCsvIds(new_ids), JoinCsvIds(new_ids));
 
 	result.ok = true;
+	return result;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6C: pair discovery classification, aggregation, profile/reviewed CSV
+// parsing, staged loot export and verification. Pure functions; the CLI
+// supplies all data.
+// ---------------------------------------------------------------------------
+
+const char* PlannerLootPathStatusName(PlannerLootPathStatus status)
+{
+	switch (status) {
+		case PlannerLootPathStatus::Verified: return "verified";
+		case PlannerLootPathStatus::Conditional: return "conditional";
+		case PlannerLootPathStatus::ZeroChance: return "zero_chance";
+		case PlannerLootPathStatus::ContentRestricted: return "content_restricted";
+	}
+	return "unknown";
+}
+
+PlannerLootPathStatus ClassifyPlannerLootPath(const PlannerLootSourcePath& path)
+{
+	// A content-filter failure dominates: production never loads the path.
+	if (!path.content_ok) {
+		return PlannerLootPathStatus::ContentRestricted;
+	}
+	// chance <= 0 never drops (first pass: Real(0,100) <= 0 is impossible;
+	// second pass: roll < 0 is impossible).
+	if (path.chance <= 0.0) {
+		return PlannerLootPathStatus::ZeroChance;
+	}
+	// Fractional chances, table probability gates and drop limits are
+	// conditional: reported, never asserted as guaranteed.
+	if (path.chance < 100.0 || path.probability < 100 || path.droplimit > 0 ||
+		path.mindrop > 0 || path.multiplier_min > 0) {
+		return PlannerLootPathStatus::Conditional;
+	}
+	return PlannerLootPathStatus::Verified;
+}
+
+PlannerTierRateCounts ComputePlannerTierRates(
+	uint32 heroic_bp, uint32 legendary_bp, bool heroic_grant, bool legendary_grant)
+{
+	// Exhaust all 10,000 draws through the Phase 4 resolver. Normal is the
+	// remainder, including suppressed tier intervals.
+	PlannerTierRateCounts counts;
+	for (uint32 draw = 0; draw < 10000; ++draw) {
+		switch (ResolveItemTierLootRoll(draw, heroic_bp, legendary_bp, heroic_grant, legendary_grant)) {
+			case ItemTier::Legendary:
+				++counts.legendary;
+				break;
+			case ItemTier::Heroic:
+				++counts.heroic;
+				break;
+			default:
+				++counts.normal;
+				break;
+		}
+	}
+	return counts;
+}
+
+namespace {
+
+// Quote-aware CSV line splitter (reviewed/profile files may quote fields).
+std::vector<std::string> SplitPlannerCsvLine(const std::string& line)
+{
+	std::vector<std::string> fields;
+	std::string field;
+	bool in_quotes = false;
+	for (size_t i = 0; i < line.size(); ++i) {
+		char c = line[i];
+		if (in_quotes) {
+			if (c == '"') {
+				if (i + 1 < line.size() && line[i + 1] == '"') {
+					field += '"';
+					++i;
+				} else {
+					in_quotes = false;
+				}
+			} else {
+				field += c;
+			}
+		} else if (c == '"') {
+			in_quotes = true;
+		} else if (c == ',') {
+			fields.push_back(field);
+			field.clear();
+		} else {
+			field += c;
+		}
+	}
+	fields.push_back(field);
+	return fields;
+}
+
+std::string TrimPlannerField(const std::string& value)
+{
+	size_t begin = value.find_first_not_of(" \t\r\n");
+	if (begin == std::string::npos) {
+		return "";
+	}
+	size_t end = value.find_last_not_of(" \t\r\n");
+	return value.substr(begin, end - begin + 1);
+}
+
+// Full-token unsigned parse: no signs, no spaces inside, no narrowing.
+bool ParseStrictU32(const std::string& text, uint32& out)
+{
+	const std::string trimmed = TrimPlannerField(text);
+	if (trimmed.empty()) {
+		return false;
+	}
+	uint64 value = 0;
+	for (char c : trimmed) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		value = value * 10 + static_cast<uint32>(c - '0');
+		if (value > 0xFFFFFFFFull) {
+			return false;
+		}
+	}
+	out = static_cast<uint32>(value);
+	return true;
+}
+
+// Locates required columns in a CSV header row; false when any is missing.
+bool LocateCsvColumns(const std::vector<std::string>& header,
+	const std::vector<std::string>& required, std::vector<size_t>& indices)
+{
+	indices.assign(required.size(), static_cast<size_t>(-1));
+	for (size_t r = 0; r < required.size(); ++r) {
+		for (size_t c = 0; c < header.size(); ++c) {
+			if (TrimPlannerField(header[c]) == required[r]) {
+				indices[r] = c;
+				break;
+			}
+		}
+		if (indices[r] == static_cast<size_t>(-1)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // anonymous namespace
+
+std::vector<PlannerNpcPair> AggregatePlannerLootPairs(
+	std::vector<PlannerLootSourcePath> paths, const PlannerPairContext& context)
+{
+	// Canonical order: input order must not matter.
+	std::sort(paths.begin(), paths.end(), [](const PlannerLootSourcePath& a, const PlannerLootSourcePath& b) {
+		if (a.npc_type_id != b.npc_type_id) return a.npc_type_id < b.npc_type_id;
+		if (a.item_id != b.item_id) return a.item_id < b.item_id;
+		if (a.lootdrop_id != b.lootdrop_id) return a.lootdrop_id < b.lootdrop_id;
+		return a.loottable_id < b.loottable_id;
+	});
+
+	std::vector<PlannerNpcPair> pairs;
+	for (size_t i = 0; i < paths.size();) {
+		PlannerNpcPair pair;
+		pair.npc_type_id = paths[i].npc_type_id;
+		pair.item_id = paths[i].item_id;
+		// Best status across paths: Verified wins over everything, so a
+		// content-restricted or zero-chance path can never hide a valid one.
+		PlannerLootPathStatus best = PlannerLootPathStatus::ContentRestricted;
+		size_t j = i;
+		while (j < paths.size() && paths[j].npc_type_id == pair.npc_type_id && paths[j].item_id == pair.item_id) {
+			const auto status = ClassifyPlannerLootPath(paths[j]);
+			pair.paths.push_back(paths[j]);
+			switch (status) {
+				case PlannerLootPathStatus::Verified: ++pair.verified_count; break;
+				case PlannerLootPathStatus::Conditional: ++pair.conditional_count; break;
+				case PlannerLootPathStatus::ZeroChance: ++pair.zero_chance_count; break;
+				case PlannerLootPathStatus::ContentRestricted: ++pair.content_restricted_count; break;
+			}
+			if (static_cast<uint8>(status) < static_cast<uint8>(best)) {
+				best = status;
+			}
+			++j;
+		}
+		pair.status = best;
+		pair.path_count = static_cast<uint32>(pair.paths.size());
+		pair.auto_suggest = pair.verified_count > 0;
+
+		// Context fill (review metadata only; never drives classification).
+		auto npc_name = context.npc_names.find(pair.npc_type_id);
+		if (npc_name != context.npc_names.end()) pair.npc_name = npc_name->second;
+		auto npc_level = context.npc_levels.find(pair.npc_type_id);
+		if (npc_level != context.npc_levels.end()) pair.npc_level = npc_level->second;
+		auto raid = context.npc_raid_targets.find(pair.npc_type_id);
+		if (raid != context.npc_raid_targets.end()) pair.raid_target = raid->second;
+		auto rare = context.npc_rare_spawns.find(pair.npc_type_id);
+		if (rare != context.npc_rare_spawns.end()) pair.rare_spawn = rare->second;
+		auto zones = context.npc_spawn_zones.find(pair.npc_type_id);
+		if (zones != context.npc_spawn_zones.end()) {
+			pair.spawn_zones = zones->second;
+			pair.has_live_spawn = !pair.spawn_zones.empty();
+		}
+
+		auto item_name = context.item_names.find(pair.item_id);
+		if (item_name != context.item_names.end()) pair.item_name = item_name->second;
+		auto group = context.item_groups.find(pair.item_id);
+		if (group != context.item_groups.end()) {
+			pair.template_group = group->second;
+			pair.enrolled = true;
+		}
+		auto lore = context.item_lore_markers.find(pair.item_id);
+		if (lore != context.item_lore_markers.end()) pair.lore_marker = lore->second;
+		auto grants = context.item_grants.find(pair.item_id);
+		if (grants != context.item_grants.end()) pair.item_grants_enabled = grants->second;
+		auto tiers = context.item_tiers.find(pair.item_id);
+		if (tiers != context.item_tiers.end()) pair.available_tiers = tiers->second;
+
+		// Current rule state (enabled and disabled alike).
+		auto rule = context.rules.find({ pair.npc_type_id, pair.item_id });
+		if (rule != context.rules.end()) {
+			pair.has_rule = true;
+			pair.rule_enabled = rule->second.enabled;
+			pair.rule_heroic_bp = rule->second.heroic_bp;
+			pair.rule_legendary_bp = rule->second.legendary_bp;
+		}
+
+		// Effective rates per 10,000 selected copies under current flags.
+		bool heroic_grant = pair.item_grants_enabled &&
+			(context.tier_grants.count(1) != 0 && context.tier_grants.at(1));
+		bool legendary_grant = pair.item_grants_enabled &&
+			(context.tier_grants.count(2) != 0 && context.tier_grants.at(2));
+		if (pair.has_rule) {
+			pair.effective = ComputePlannerTierRates(pair.rule_heroic_bp, pair.rule_legendary_bp, heroic_grant, legendary_grant);
+		} else {
+			pair.effective.normal = 10000;
+		}
+
+		// Profile expansion: resolved rates for review only, never approved.
+		// Suggestions require a verified ordinary local path.
+		auto profile = context.npc_profiles.find(pair.npc_type_id);
+		if (profile != context.npc_profiles.end()) {
+			pair.profile = profile->second;
+			auto rates = context.profile_rates.find(profile->second);
+			if (rates != context.profile_rates.end() && pair.auto_suggest) {
+				pair.proposed_heroic_bp = rates->second.first;
+				pair.proposed_legendary_bp = rates->second.second;
+			}
+		}
+
+		pairs.push_back(std::move(pair));
+		i = j;
+	}
+	return pairs;
+}
+
+bool ParsePlannerNpcProfilesCsv(
+	const std::string& text, std::vector<PlannerNpcProfileRow>& out, std::vector<std::string>& errors)
+{
+	std::vector<std::string> lines;
+	{
+		std::istringstream stream(text);
+		std::string line;
+		while (std::getline(stream, line)) {
+			const std::string trimmed = TrimPlannerField(line);
+			if (trimmed.empty() || trimmed[0] == '#') {
+				continue;
+			}
+			lines.push_back(line);
+		}
+	}
+	if (lines.empty()) {
+		errors.push_back("profile file is empty");
+		return false;
+	}
+	auto header = SplitPlannerCsvLine(lines[0]);
+	std::vector<size_t> indices;
+	if (!LocateCsvColumns(header, { "npc_type_id", "profile" }, indices)) {
+		errors.push_back("profile file header must contain npc_type_id,profile");
+		return false;
+	}
+	std::map<uint32, size_t> seen;
+	bool ok = true;
+	for (size_t i = 1; i < lines.size(); ++i) {
+		auto fields = SplitPlannerCsvLine(lines[i]);
+		const size_t line_number = static_cast<int>(i) + 1;
+		if (fields.size() <= std::max(indices[0], indices[1])) {
+			errors.push_back(fmt::format("line {}: expected npc_type_id,profile columns", line_number));
+			ok = false;
+			continue;
+		}
+		uint32 npc_type_id = 0;
+		if (!ParseStrictU32(fields[indices[0]], npc_type_id) || npc_type_id == 0) {
+			errors.push_back(fmt::format("line {}: npc_type_id '{}' is not an exact positive integer (no wildcards or ranges)",
+				line_number, TrimPlannerField(fields[indices[0]])));
+			ok = false;
+			continue;
+		}
+		const std::string profile = TrimPlannerField(fields[indices[1]]);
+		if (profile.empty()) {
+			errors.push_back(fmt::format("line {}: empty profile name", line_number));
+			ok = false;
+			continue;
+		}
+		auto duplicate = seen.find(npc_type_id);
+		if (duplicate != seen.end()) {
+			errors.push_back(fmt::format("line {}: duplicate npc_type_id {} (first at line {})",
+				line_number, npc_type_id, duplicate->second));
+			ok = false;
+			continue;
+		}
+		seen[npc_type_id] = line_number;
+		out.push_back(PlannerNpcProfileRow{ npc_type_id, profile });
+	}
+	return ok;
+}
+
+bool ParsePlannerNpcProfileRatesCsv(
+	const std::string& text, std::vector<PlannerNpcProfileRateRow>& out, std::vector<std::string>& errors)
+{
+	std::vector<std::string> lines;
+	{
+		std::istringstream stream(text);
+		std::string line;
+		while (std::getline(stream, line)) {
+			const std::string trimmed = TrimPlannerField(line);
+			if (trimmed.empty() || trimmed[0] == '#') {
+				continue;
+			}
+			lines.push_back(line);
+		}
+	}
+	if (lines.empty()) {
+		errors.push_back("profile rates file is empty");
+		return false;
+	}
+	auto header = SplitPlannerCsvLine(lines[0]);
+	std::vector<size_t> indices;
+	if (!LocateCsvColumns(header, { "profile", "heroic_bp", "legendary_bp" }, indices)) {
+		errors.push_back("profile rates file header must contain profile,heroic_bp,legendary_bp");
+		return false;
+	}
+	std::map<std::string, size_t> seen;
+	bool ok = true;
+	for (size_t i = 1; i < lines.size(); ++i) {
+		auto fields = SplitPlannerCsvLine(lines[i]);
+		const size_t line_number = static_cast<int>(i) + 1;
+		if (fields.size() <= std::max(std::max(indices[0], indices[1]), indices[2])) {
+			errors.push_back(fmt::format("line {}: expected profile,heroic_bp,legendary_bp columns", line_number));
+			ok = false;
+			continue;
+		}
+		const std::string profile = TrimPlannerField(fields[indices[0]]);
+		if (profile.empty()) {
+			errors.push_back(fmt::format("line {}: empty profile name", line_number));
+			ok = false;
+			continue;
+		}
+		uint32 heroic_bp = 0, legendary_bp = 0;
+		if (!ParseStrictU32(fields[indices[1]], heroic_bp) || !ParseStrictU32(fields[indices[2]], legendary_bp)) {
+			errors.push_back(fmt::format("line {}: rates must be plain integers", line_number));
+			ok = false;
+			continue;
+		}
+		// Phase 4 bounds, same reasons as ValidateItemTierLootRule.
+		if (heroic_bp > 10000) {
+			errors.push_back(fmt::format("profile '{}': heroic_bp [{}] must be in [0, 10000]", profile, heroic_bp));
+			ok = false;
+			continue;
+		}
+		if (legendary_bp > 10000) {
+			errors.push_back(fmt::format("profile '{}': legendary_bp [{}] must be in [0, 10000]", profile, legendary_bp));
+			ok = false;
+			continue;
+		}
+		if (heroic_bp + legendary_bp > 10000) {
+			errors.push_back(fmt::format("profile '{}': heroic_bp + legendary_bp [{}] exceeds 10000", profile, heroic_bp + legendary_bp));
+			ok = false;
+			continue;
+		}
+		auto duplicate = seen.find(profile);
+		if (duplicate != seen.end()) {
+			errors.push_back(fmt::format("line {}: duplicate profile '{}' (first at line {})", line_number, profile, duplicate->second));
+			ok = false;
+			continue;
+		}
+		seen[profile] = line_number;
+		out.push_back(PlannerNpcProfileRateRow{ profile, heroic_bp, legendary_bp });
+	}
+	return ok;
+}
+
+bool ParsePlannerReviewedPairsCsv(
+	const std::string& text, std::vector<PlannerReviewedPairRow>& out, std::vector<std::string>& errors)
+{
+	std::vector<std::string> lines;
+	{
+		std::istringstream stream(text);
+		std::string line;
+		while (std::getline(stream, line)) {
+			const std::string trimmed = TrimPlannerField(line);
+			if (trimmed.empty() || trimmed[0] == '#') {
+				continue;
+			}
+			lines.push_back(line);
+		}
+	}
+	if (lines.empty()) {
+		errors.push_back("reviewed file is empty");
+		return false;
+	}
+	auto header = SplitPlannerCsvLine(lines[0]);
+	std::vector<size_t> indices;
+	if (!LocateCsvColumns(header,
+			{ "npc_type_id", "item_id", "heroic_bp", "legendary_bp", "approved", "enable_item_grants" },
+			indices)) {
+		errors.push_back("reviewed file header must contain npc_type_id,item_id,heroic_bp,legendary_bp,approved,enable_item_grants");
+		return false;
+	}
+	std::map<std::pair<uint32, uint32>, size_t> seen;
+	bool ok = true;
+	for (size_t i = 1; i < lines.size(); ++i) {
+		auto fields = SplitPlannerCsvLine(lines[i]);
+		const size_t line_number = static_cast<int>(i) + 1;
+		const size_t needed = *std::max_element(indices.begin(), indices.end());
+		if (fields.size() <= needed) {
+			errors.push_back(fmt::format("line {}: missing decision columns", line_number));
+			ok = false;
+			continue;
+		}
+		uint32 npc_type_id = 0, item_id = 0, heroic_bp = 0, legendary_bp = 0;
+		std::string item_error;
+		if (!ParseStrictU32(fields[indices[0]], npc_type_id) || npc_type_id == 0) {
+			errors.push_back(fmt::format("line {}: npc_type_id '{}' is not a positive integer", line_number, TrimPlannerField(fields[indices[0]])));
+			ok = false;
+			continue;
+		}
+		if (!ParseEnrollableItemId(TrimPlannerField(fields[indices[1]]), item_id, item_error)) {
+			errors.push_back(fmt::format("line {}: item_id '{}': {}", line_number, TrimPlannerField(fields[indices[1]]), item_error));
+			ok = false;
+			continue;
+		}
+		if (!ParseStrictU32(fields[indices[2]], heroic_bp) || !ParseStrictU32(fields[indices[3]], legendary_bp)) {
+			errors.push_back(fmt::format("line {}: rates must be plain integers", line_number));
+			ok = false;
+			continue;
+		}
+		if (heroic_bp > 10000 || legendary_bp > 10000 || heroic_bp + legendary_bp > 10000) {
+			errors.push_back(fmt::format("line {}: rates must satisfy heroic_bp,legendary_bp in [0,10000] with sum <= 10000 (got {}/{} )",
+				line_number, heroic_bp, legendary_bp));
+			ok = false;
+			continue;
+		}
+		const std::string approved = TrimPlannerField(fields[indices[4]]);
+		const std::string enable = TrimPlannerField(fields[indices[5]]);
+		if ((approved != "0" && approved != "1") || (enable != "0" && enable != "1")) {
+			errors.push_back(fmt::format("line {}: approved and enable_item_grants must be exactly 0 or 1 (got '{}','{}')",
+				line_number, approved, enable));
+			ok = false;
+			continue;
+		}
+		const auto key = std::make_pair(npc_type_id, item_id);
+		auto duplicate = seen.find(key);
+		if (duplicate != seen.end()) {
+			errors.push_back(fmt::format("line {}: duplicate reviewed pair ({}, {}) (first at line {})",
+				line_number, npc_type_id, item_id, duplicate->second));
+			ok = false;
+			continue;
+		}
+		seen[key] = line_number;
+		out.push_back(PlannerReviewedPairRow{ npc_type_id, item_id, heroic_bp, legendary_bp, approved == "1", enable == "1", static_cast<int>(line_number) });
+	}
+	return ok;
+}
+
+namespace {
+
+// Bounded chunking for VALUES rows and IN lists.
+constexpr size_t PlannerSqlChunkSize = 200;
+
+std::string PlannerExpectedTableRows(
+	const std::vector<std::array<uint32, 4>>& rows)
+{
+	// One complete INSERT statement per chunk, so batches above the chunk
+	// size produce several valid statements instead of bare tuples after
+	// the first INSERT ends.
+	std::string out;
+	for (size_t i = 0; i < rows.size(); i += PlannerSqlChunkSize) {
+		const size_t end = std::min(rows.size(), i + PlannerSqlChunkSize);
+		std::string chunk =
+			"INSERT INTO `ph6c_expected` (`npc_type_id`, `item_id`, `heroic_bp`, `legendary_bp`) VALUES";
+		for (size_t j = i; j < end; ++j) {
+			chunk += fmt::format("\n  ({}, {}, {}, {}){}", rows[j][0], rows[j][1], rows[j][2],
+			                     rows[j][3], j + 1 < end ? "," : "");
+		}
+		out += chunk + ";\n";
+	}
+	return out;
+}
+
+// Two-column (npc_type_id, item_id) rows for the ph6c_reviewed tables.
+std::string PlannerReviewedTableRows(const std::vector<std::array<uint32, 2>>& rows)
+{
+	std::string out;
+	for (size_t i = 0; i < rows.size(); i += PlannerSqlChunkSize) {
+		const size_t end = std::min(rows.size(), i + PlannerSqlChunkSize);
+		std::string chunk = "INSERT INTO `ph6c_reviewed` (`npc_type_id`, `item_id`) VALUES";
+		for (size_t j = i; j < end; ++j) {
+			chunk += fmt::format("\n  ({}, {}){}", rows[j][0], rows[j][1], j + 1 < end ? "," : "");
+		}
+		out += chunk + ";\n";
+	}
+	return out;
+}
+
+std::string PlannerChunkedPairList(const std::vector<std::array<uint32, 4>>& rows)
+{
+	// Complete row-tuple condition: (npc_type_id, item_id) IN ((..),(..)) [OR ...]
+	std::string out;
+	for (size_t i = 0; i < rows.size(); i += PlannerSqlChunkSize) {
+		const size_t end = std::min(rows.size(), i + PlannerSqlChunkSize);
+		if (!out.empty()) {
+			out += " OR ";
+		}
+		std::string chunk;
+		for (size_t j = i; j < end; ++j) {
+			if (!chunk.empty()) {
+				chunk += ",";
+			}
+			chunk += fmt::format("({}, {})", rows[j][0], rows[j][1]);
+		}
+		out += fmt::format("(`npc_type_id`, `item_id`) IN ({})", chunk);
+	}
+	return out.empty() ? "0" : out;
+}
+
+std::string PlannerTierFlagDriftChecks(const std::vector<ItemTierRow>& tiers)
+{
+	std::string out;
+	for (const auto& tier : tiers) {
+		out += fmt::format("    SET tier_drift = tier_drift + (SELECT COUNT(*) FROM `item_tiers` WHERE `tier_id` = {} AND `allow_new_grants` <> {});\n",
+			static_cast<unsigned>(tier.tier_id), tier.allow_new_grants ? 1 : 0);
+	}
+	if (out.empty()) {
+		out = "    SET tier_drift = 0;\n";
+	}
+	return out;
+}
+
+} // anonymous namespace
+
+PlannerLootExportResult GeneratePlannerLootExportSql(const PlannerLootExportRequest& request)
+{
+	PlannerLootExportResult result;
+
+	if (request.plan_schema != "heroic_phase6c/1") {
+		result.error = fmt::format("unsupported plan schema '{}' (expected heroic_phase6c/1)", request.plan_schema);
+		return result;
+	}
+	if (request.plan_fingerprint != request.live_fingerprint) {
+		result.error = fmt::format("stale plan: fingerprint {} does not match live {} (re-run loot-scan)",
+			request.plan_fingerprint, request.live_fingerprint);
+		return result;
+	}
+	if (request.reviewed.empty()) {
+		result.error = "reviewed list is empty";
+		return result;
+	}
+	if (!request.lookup) {
+		result.error = "export requires a base item lookup";
+		return result;
+	}
+
+	// Index plan pairs, live pairs and live rules for exact lookups.
+	std::map<std::pair<uint32, uint32>, const PlannerNpcPair*> plan_pairs;
+	for (const auto& pair : request.plan_pairs) {
+		plan_pairs[{ pair.npc_type_id, pair.item_id }] = &pair;
+	}
+	std::map<std::pair<uint32, uint32>, const PlannerNpcPair*> live_pairs;
+	for (const auto& pair : request.live_pairs) {
+		live_pairs[{ pair.npc_type_id, pair.item_id }] = &pair;
+	}
+	std::map<std::pair<uint32, uint32>, const ItemTierLootRule*> live_rules;
+	for (const auto& rule : request.live_rules) {
+		live_rules[{ rule.npc_type_id, rule.item_id }] = &rule;
+	}
+
+	// Per-row revalidation against authoritative live data.
+	struct BatchPair {
+		uint32 npc_type_id, item_id, heroic_bp, legendary_bp;
+		std::array<uint32, 4> key;
+	};
+	std::vector<BatchPair> batch;
+	std::map<uint32, std::set<bool>> item_approvals; // item -> enable_item_grants values seen
+	std::map<uint32, size_t> batch_item_count;
+	for (const auto& row : request.reviewed) {
+		const auto key = std::make_pair(row.npc_type_id, row.item_id);
+		const std::string where = fmt::format("reviewed pair ({}, {})", row.npc_type_id, row.item_id);
+		if (!plan_pairs.count(key)) {
+			result.failures.push_back(fmt::format("{}: not present in the scan plan (stale or unreviewed)", where));
+			continue;
+		}
+		if (!live_pairs.count(key)) {
+			result.failures.push_back(fmt::format("{}: not present in the current scan (sources changed; re-run loot-scan)", where));
+			continue;
+		}
+		if (!request.live_item_grants.count(row.item_id)) {
+			result.failures.push_back(fmt::format("{}: item {} is not enrolled (ineligible)", where, row.item_id));
+			continue;
+		}
+		if (!row.approved) {
+			result.not_approved.push_back(fmt::format("{}: not approved (approved = 0), no SQL generated", where));
+			continue;
+		}
+		// Only approved rows decide the item's flip; an unapproved row's
+		// enable_item_grants value is inert.
+		item_approvals[row.item_id].insert(row.enable_item_grants);
+		auto rule = live_rules.find(key);
+		if (rule != live_rules.end()) {
+			// Existing Phase 4 rules take precedence, even disabled/custom.
+			if (rule->second->heroic_bp == row.heroic_bp && rule->second->legendary_bp == row.legendary_bp) {
+				result.unchanged.push_back(fmt::format("{}: rule already present with identical rates ({}/{})",
+					where, row.heroic_bp, row.legendary_bp));
+			} else {
+				result.skipped.push_back(fmt::format("{}: existing rule differs (live {}/{}, reviewed {}/{}); flagged and skipped, never overwritten",
+					where, rule->second->heroic_bp, rule->second->legendary_bp, row.heroic_bp, row.legendary_bp));
+			}
+			continue;
+		}
+		batch.push_back(BatchPair{ row.npc_type_id, row.item_id, row.heroic_bp, row.legendary_bp,
+			{ row.npc_type_id, row.item_id, row.heroic_bp, row.legendary_bp } });
+		batch_item_count[row.item_id]++;
+	}
+
+	if (!result.failures.empty()) {
+		result.error = fmt::format("{} reviewed pair(s) failed revalidation; first: {}",
+			result.failures.size(), result.failures.front());
+		return result;
+	}
+
+	// Consistent enable_item_grants approval per item; disabled items require
+	// an explicit, consistent approval before anything activates.
+	std::map<uint32, bool> item_flips; // item -> approved 0 -> 1 flip
+	for (const auto& [item_id, values] : item_approvals) {
+		if (values.size() > 1) {
+			result.failures.push_back(fmt::format("item {}: conflicting enable_item_grants approvals across reviewed rows (must be consistent)", item_id));
+			continue;
+		}
+		const bool wants_flip = values.count(true) != 0;
+		const bool starts_disabled = !request.live_item_grants.at(item_id);
+		if (starts_disabled && !wants_flip) {
+			result.failures.push_back(fmt::format("item {}: starts with grants disabled; activation requires explicit enable_item_grants = 1 consistently across its reviewed rows", item_id));
+			continue;
+		}
+		if (starts_disabled && wants_flip) {
+			item_flips[item_id] = true;
+		}
+	}
+	if (!result.failures.empty()) {
+		result.error = fmt::format("{} item(s) failed approval consistency checks; first: {}",
+			result.failures.size(), result.failures.front());
+		return result;
+	}
+
+	// Cross-NPC analysis: before flipping any item flag, enumerate every
+	// enabled rule for that item (including pairs outside this report). A
+	// reviewed, approved pair counts as reviewed even when it stays unchanged
+	// (an existing identical rule); an enabled rule that was never approved in
+	// this batch would gain effective grants -> block activation.
+	std::set<std::pair<uint32, uint32>> batch_keys;
+	for (const auto& pair : batch) {
+		batch_keys.insert({ pair.npc_type_id, pair.item_id });
+	}
+	std::set<std::pair<uint32, uint32>> reviewed_approved_keys;
+	for (const auto& row : request.reviewed) {
+		if (row.approved) {
+			reviewed_approved_keys.insert({ row.npc_type_id, row.item_id });
+		}
+	}
+	std::map<uint32, std::vector<std::string>> unreviewed_enabled;
+	for (const auto& [item_id, flip] : item_flips) {
+		for (const auto& rule : request.live_rules) {
+			if (rule.item_id != item_id || !rule.enabled) {
+				continue;
+			}
+			if (rule.heroic_bp == 0 && rule.legendary_bp == 0) {
+				continue; // zero-rate rules gain nothing effective
+			}
+			if (reviewed_approved_keys.count({ rule.npc_type_id, rule.item_id })) {
+				continue; // reviewed and approved in this batch
+			}
+			unreviewed_enabled[item_id].push_back(
+				fmt::format("({}, {}) at {}/{} bp", rule.npc_type_id, rule.item_id, rule.heroic_bp, rule.legendary_bp));
+		}
+	}
+	for (const auto& [item_id, pairs] : unreviewed_enabled) {
+		result.blocked_items.push_back(fmt::format("item {}: activation blocked; unreviewed enabled rule(s) would gain effective grants: {}",
+			item_id, fmt::join(pairs, ", ")));
+	}
+	if (!result.blocked_items.empty()) {
+		result.error = "activation blocked by unreviewed enabled rules for shared items; revise the plan to review every enabled rule for affected items";
+		return result;
+	}
+
+	if (batch.empty()) {
+		result.error = "no new pairs in the reviewed list (all rows unchanged, skipped or not approved)";
+		return result;
+	}
+
+	// Whole-ruleset validation: the current ruleset and the complete proposed
+	// ruleset (staged and activated) must both build through production code.
+	std::unique_ptr<ItemTierCatalog> catalog;
+	std::string build_error;
+	if (!ItemTierCatalog::Build(request.tiers, request.live_eligibility, request.live_modifiers,
+			request.live_overrides, request.lookup, catalog, build_error)) {
+		result.error = fmt::format("live tier configuration failed validation: {}", build_error);
+		return result;
+	}
+	{
+		std::unique_ptr<ItemTierLootRules> live_built;
+		if (!ItemTierLootRules::Build(request.live_rules, *catalog, live_built, build_error)) {
+			result.error = fmt::format("current item_tier_loot_rules is invalid (automatic rolls would be disabled zone-wide): {}", build_error);
+			return result;
+		}
+	}
+	{
+		std::vector<ItemTierLootRule> staged = request.live_rules;
+		for (const auto& pair : batch) {
+			staged.push_back(ItemTierLootRule{ pair.npc_type_id, pair.item_id, pair.heroic_bp, pair.legendary_bp, false });
+		}
+		std::unique_ptr<ItemTierLootRules> staged_built;
+		if (!ItemTierLootRules::Build(staged, *catalog, staged_built, build_error)) {
+			result.error = fmt::format("proposed staged ruleset is invalid: {}", build_error);
+			return result;
+		}
+		std::vector<ItemTierLootRule> activated = staged;
+		for (auto& rule : activated) {
+			if (batch_keys.count({ rule.npc_type_id, rule.item_id })) {
+				rule.enabled = true;
+			}
+		}
+		std::unique_ptr<ItemTierLootRules> activated_built;
+		if (!ItemTierLootRules::Build(activated, *catalog, activated_built, build_error)) {
+			result.error = fmt::format("proposed activated ruleset is invalid: {}", build_error);
+			return result;
+		}
+	}
+
+	// --- diff (human-readable) ---------------------------------------------
+	std::vector<std::array<uint32, 4>> expected_rows;
+	for (const auto& pair : batch) {
+		expected_rows.push_back(pair.key);
+	}
+	std::vector<uint32> flip_items;
+	for (const auto& [item_id, flip] : item_flips) {
+		flip_items.push_back(item_id);
+	}
+	std::sort(flip_items.begin(), flip_items.end());
+
+	result.diff_text += fmt::format("HEROIC_PHASE6C loot export diff\n");
+	result.diff_text += fmt::format("new staged pairs: {}\n", batch.size());
+	for (const auto& pair : batch) {
+		const auto live_it = live_pairs.find({ pair.npc_type_id, pair.item_id });
+		const auto* live_pair = live_it != live_pairs.end() ? live_it->second : nullptr;
+		bool heroic_grant = live_pair && live_pair->item_grants_enabled;
+		bool tier1 = request.tier_grants.count(1) != 0 && request.tier_grants.at(1);
+		bool tier2 = request.tier_grants.count(2) != 0 && request.tier_grants.at(2);
+		auto rates = ComputePlannerTierRates(pair.heroic_bp, pair.legendary_bp,
+			(live_pair ? live_pair->item_grants_enabled : false) && tier1,
+			(live_pair ? live_pair->item_grants_enabled : false) && tier2);
+		result.diff_text += fmt::format("  + ({}, {}) {} {} {}:{} bp -> effective per 10k selected copies: N={} H={} L={}\n",
+			pair.npc_type_id, pair.item_id,
+			live_pair ? live_pair->npc_name.c_str() : "?",
+			live_pair ? live_pair->item_name.c_str() : "?",
+			pair.heroic_bp, pair.legendary_bp,
+			rates.normal, rates.heroic, rates.legendary);
+		if (live_pair && live_pair->status != PlannerLootPathStatus::Verified) {
+			result.diff_text += fmt::format("      note: path status {} ({} path(s)); conditional, not guaranteed\n",
+				PlannerLootPathStatusName(live_pair->status), live_pair->path_count);
+		}
+		if (!tier1 || !tier2) {
+			result.diff_text += fmt::format("      note: suppressed tiers (tier grants off) fall to Normal and are never redistributed\n");
+		}
+	}
+	for (const auto& line : result.unchanged) {
+		result.diff_text += fmt::format("  = {}\n", line);
+	}
+	for (const auto& line : result.skipped) {
+		result.diff_text += fmt::format("  ! {}\n", line);
+	}
+	for (const auto& line : result.not_approved) {
+		result.diff_text += fmt::format("  . {}\n", line);
+	}
+	for (const auto& item_id : flip_items) {
+		result.diff_text += fmt::format("  flag item {}: allow_new_grants 0 -> 1 (explicitly approved)\n", item_id);
+		result.diff_text += fmt::format("      note: enabling an item also permits other existing grant paths (e.g. GM creation); rules alone are not the only source\n");
+	}
+	for (const auto& line : result.blocked_items) {
+		result.diff_text += fmt::format("  blocked: {}\n", line);
+	}
+
+	// --- preflight (SELECT only) --------------------------------------------
+	result.preflight_sql = fmt::format(
+		"-- HEROIC_PHASE6C preflight (read-only). Run before stage.sql.\n"
+		"-- Existing batch pairs (must be 0):\n"
+		"SELECT COUNT(*) AS existing_batch_pairs FROM `item_tier_loot_rules`\n"
+		" WHERE ({});\n"
+		"-- Enrollment of batch items (must equal {}):\n"
+		"SELECT COUNT(DISTINCT `item_id`) AS enrolled_batch_items FROM `item_tier_eligibility`\n"
+		" WHERE `item_id` IN ({});\n"
+		"-- Current grant flags for batch items:\n"
+		"SELECT `item_id`, `allow_new_grants` FROM `item_tier_eligibility`\n"
+		" WHERE `item_id` IN ({}) ORDER BY `item_id`;\n"
+		"-- Tier grant flags (must match the plan):\n"
+		"SELECT `tier_id`, `allow_new_grants` FROM `item_tiers` ORDER BY `tier_id`;\n"
+		"-- Enabled rules for items whose flag this batch flips (cross-NPC check;\n"
+		"-- every enabled rule must be reviewed in this batch):\n"
+		"SELECT `npc_type_id`, `item_id`, `heroic_bp`, `legendary_bp`, `enabled`\n"
+		" FROM `item_tier_loot_rules` WHERE `enabled` = 1 AND `item_id` IN ({}) ORDER BY `item_id`, `npc_type_id`;\n",
+		PlannerChunkedPairList(expected_rows),
+		batch_item_count.size(),
+		[&] {
+			std::string ids;
+			for (const auto& pair : batch) {
+				if (!ids.empty()) ids += ",";
+				ids += std::to_string(pair.item_id);
+			}
+			std::sort(ids.begin(), ids.end());
+			return ids;
+		}(),
+		[&] {
+			std::string ids;
+			for (const auto& [item_id, count] : batch_item_count) {
+				if (!ids.empty()) ids += ",";
+				ids += std::to_string(item_id);
+			}
+			return ids;
+		}(),
+		flip_items.empty() ? std::string("0") : fmt::format("{}", fmt::join(flip_items, ",")));
+
+	// --- stage (guarded INSERT, staged disabled) ------------------------------
+	result.stage_sql = fmt::format(
+		"-- HEROIC_PHASE6C stage batch ({} new rule pairs, staged with enabled = 0).\n"
+		"-- Generated by item_tier_planner loot-export; never applied by the tool.\n"
+		"-- Apply with the mysql client (DELIMITER is handled client-side).\n"
+		"-- The guard SIGNALs on any prior-state mismatch; the client stops before\n"
+		"-- any write, so a mismatch never produces partial rows.\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n"
+		"CREATE TEMPORARY TABLE `ph6c_expected` (\n"
+		"  `npc_type_id` INT UNSIGNED NOT NULL,\n"
+		"  `item_id` INT UNSIGNED NOT NULL,\n"
+		"  `heroic_bp` INT UNSIGNED NOT NULL,\n"
+		"  `legendary_bp` INT UNSIGNED NOT NULL,\n"
+		"  PRIMARY KEY (`npc_type_id`, `item_id`)\n"
+		") ENGINE=InnoDB;\n"
+		"{}"
+		"DROP PROCEDURE IF EXISTS `ph6c_stage_guard`;\n"
+		"DELIMITER //\n"
+		"CREATE PROCEDURE `ph6c_stage_guard`()\n"
+		"BEGIN\n"
+		"    DECLARE existing INT DEFAULT 0;\n"
+		"    DECLARE enrolled INT DEFAULT 0;\n"
+		"    DECLARE tier_drift INT DEFAULT 0;\n"
+		"    SET existing = (SELECT COUNT(*) FROM `item_tier_loot_rules` r\n"
+		"                     JOIN `ph6c_expected` e ON e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`);\n"
+		"    IF existing > 0 THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C stage guard: batch pair already exists';\n"
+		"    END IF;\n"
+		"    SET enrolled = (SELECT COUNT(DISTINCT `item_id`) FROM `item_tier_eligibility`\n"
+		"                     WHERE `item_id` IN (SELECT `item_id` FROM `ph6c_expected`));\n"
+		"    IF enrolled <> (SELECT COUNT(DISTINCT `item_id`) FROM `ph6c_expected`) THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C stage guard: batch items not enrolled';\n"
+		"    END IF;\n"
+		"{}\n"
+		"    IF tier_drift > 0 THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C stage guard: tier grant flags drifted';\n"
+		"    END IF;\n"
+		"END //\n"
+		"DELIMITER ;\n"
+		"CALL `ph6c_stage_guard`();\n"
+		"DROP PROCEDURE `ph6c_stage_guard`;\n"
+		"START TRANSACTION;\n"
+		"INSERT INTO `item_tier_loot_rules` (`npc_type_id`, `item_id`, `heroic_bp`, `legendary_bp`, `enabled`)\n"
+		"SELECT `npc_type_id`, `item_id`, `heroic_bp`, `legendary_bp`, 0 FROM `ph6c_expected`;\n"
+		"COMMIT;\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n",
+		batch.size(),
+		PlannerExpectedTableRows(expected_rows),
+		PlannerTierFlagDriftChecks(request.tiers));
+
+	// --- activate (guarded enable + approved flag flips) -----------------------
+	// ph6c_reviewed lists every approved reviewed pair: an unchanged existing
+	// rule reviewed in this batch counts as reviewed for the cross-NPC check.
+	std::string activate_reviewed_rows;
+	{
+		std::vector<std::array<uint32, 2>> reviewed_rows;
+		for (const auto& row : request.reviewed) {
+			if (row.approved) {
+				reviewed_rows.push_back({ row.npc_type_id, row.item_id });
+			}
+		}
+		std::sort(reviewed_rows.begin(), reviewed_rows.end());
+		reviewed_rows.erase(std::unique(reviewed_rows.begin(), reviewed_rows.end()), reviewed_rows.end());
+		activate_reviewed_rows = PlannerReviewedTableRows(reviewed_rows);
+	}
+	std::string activate_flip_updates;
+	for (const auto& item_id : flip_items) {
+		activate_flip_updates += fmt::format(
+			"UPDATE `item_tier_eligibility` SET `allow_new_grants` = 1\n"
+			" WHERE `item_id` = {} AND `allow_new_grants` = 0;\n", item_id);
+	}
+	std::string activate_cross_npc_checks;
+	for (const auto& item_id : flip_items) {
+		activate_cross_npc_checks += fmt::format(
+			"    SET cross_npc = cross_npc + (SELECT COUNT(*) FROM `item_tier_loot_rules` r\n"
+			"      WHERE r.`item_id` = {} AND r.`enabled` = 1\n"
+			"        AND NOT EXISTS (SELECT 1 FROM `ph6c_reviewed` e\n"
+			"          WHERE e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`));\n", item_id);
+	}
+	result.activate_sql = fmt::format(
+		"-- HEROIC_PHASE6C activate batch (flip staged rules to enabled = 1).\n"
+		"-- Re-checks prior state at apply time: staged rows intact, item flags at\n"
+		"-- recorded originals, tier flags unchanged, and no enabled rule for a\n"
+		"-- flipped item outside the approved reviewed set (unexpected rules ->\n"
+		"-- loud failure, no partial writes).\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n"
+		"CREATE TEMPORARY TABLE `ph6c_expected` (\n"
+		"  `npc_type_id` INT UNSIGNED NOT NULL,\n"
+		"  `item_id` INT UNSIGNED NOT NULL,\n"
+		"  `heroic_bp` INT UNSIGNED NOT NULL,\n"
+		"  `legendary_bp` INT UNSIGNED NOT NULL,\n"
+		"  PRIMARY KEY (`npc_type_id`, `item_id`)\n"
+		") ENGINE=InnoDB;\n"
+		"{}"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_reviewed`;\n"
+		"CREATE TEMPORARY TABLE `ph6c_reviewed` (\n"
+		"  `npc_type_id` INT UNSIGNED NOT NULL,\n"
+		"  `item_id` INT UNSIGNED NOT NULL,\n"
+		"  PRIMARY KEY (`npc_type_id`, `item_id`)\n"
+		") ENGINE=InnoDB;\n"
+		"{}"
+		"DROP PROCEDURE IF EXISTS `ph6c_activate_guard`;\n"
+		"DELIMITER //\n"
+		"CREATE PROCEDURE `ph6c_activate_guard`()\n"
+		"BEGIN\n"
+		"    DECLARE staged INT DEFAULT 0;\n"
+		"    DECLARE flags_ok INT DEFAULT 0;\n"
+		"    DECLARE tier_drift INT DEFAULT 0;\n"
+		"    DECLARE cross_npc INT DEFAULT 0;\n"
+		"    SET staged = (SELECT COUNT(*) FROM `item_tier_loot_rules` r\n"
+		"                   JOIN `ph6c_expected` e ON e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`\n"
+		"                   WHERE r.`enabled` = 0 AND r.`heroic_bp` = e.`heroic_bp` AND r.`legendary_bp` = e.`legendary_bp`);\n"
+		"    IF staged <> (SELECT COUNT(*) FROM `ph6c_expected`) THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C activate guard: staged rows missing or drifted';\n"
+		"    END IF;\n"
+		"{}\n"
+		"    IF flags_ok <> {} THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C activate guard: item grant flags drifted';\n"
+		"    END IF;\n"
+		"{}\n"
+		"    IF cross_npc > 0 THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C activate guard: unreviewed enabled rule for flipped item';\n"
+		"    END IF;\n"
+		"END //\n"
+		"DELIMITER ;\n"
+		"CALL `ph6c_activate_guard`();\n"
+		"DROP PROCEDURE `ph6c_activate_guard`;\n"
+		"START TRANSACTION;\n"
+		"UPDATE `item_tier_loot_rules` r JOIN `ph6c_expected` e\n"
+		"  ON e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`\n"
+		" SET r.`enabled` = 1;\n"
+		"{}\n"
+		"COMMIT;\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_reviewed`;\n",
+		PlannerExpectedTableRows(expected_rows),
+		activate_reviewed_rows,
+		flip_items.empty() ? std::string("    SET flags_ok = 0;\n") : [&] {
+			std::string checks;
+			for (const auto& item_id : flip_items) {
+				checks += fmt::format("    SET flags_ok = flags_ok + (SELECT COUNT(*) FROM `item_tier_eligibility` WHERE `item_id` = {} AND `allow_new_grants` = 0);\n", item_id);
+			}
+			return checks;
+		}(),
+		flip_items.size(),
+		activate_cross_npc_checks.empty() ? std::string("    SET cross_npc = 0;\n") : activate_cross_npc_checks,
+		activate_flip_updates);
+
+	// --- postflight (SELECT only) ----------------------------------------------
+	result.postflight_sql = fmt::format(
+		"-- HEROIC_PHASE6C postflight counts (run after activate.sql).\n"
+		"SELECT COUNT(*) AS total_rules FROM `item_tier_loot_rules`;\n"
+		"SELECT COUNT(*) AS batch_rules_enabled FROM `item_tier_loot_rules`\n"
+		" WHERE ({}) AND `enabled` = 1;\n"
+		"SELECT COUNT(*) AS batch_rules_disabled FROM `item_tier_loot_rules`\n"
+		" WHERE ({}) AND `enabled` = 0;\n"
+		"SELECT `item_id`, `allow_new_grants` FROM `item_tier_eligibility`\n"
+		" WHERE `item_id` IN ({}) ORDER BY `item_id`;\n",
+		PlannerChunkedPairList(expected_rows),
+		PlannerChunkedPairList(expected_rows),
+		flip_items.empty() ? std::string("0") : fmt::format("{}", fmt::join(flip_items, ",")));
+
+	// --- rollback ----------------------------------------------------------------
+	// Disables only batch-created rules that still match recorded state; a
+	// previously flipped item flag is restored only when no enabled rule
+	// remains for the item (safe for unrelated grants and later rules).
+	// Disabled batch rows remain (no DELETE): issued tiers and corpses keep
+	// their recorded provenance.
+	std::string rollback_flag_restores;
+	std::string rollback_reviewed_rows;
+	{
+		std::vector<std::array<uint32, 2>> reviewed_rows;
+		for (const auto& row : request.reviewed) {
+			if (row.approved) {
+				reviewed_rows.push_back({ row.npc_type_id, row.item_id });
+			}
+		}
+		std::sort(reviewed_rows.begin(), reviewed_rows.end());
+		reviewed_rows.erase(std::unique(reviewed_rows.begin(), reviewed_rows.end()), reviewed_rows.end());
+		rollback_reviewed_rows = PlannerReviewedTableRows(reviewed_rows);
+		for (const auto& item_id : flip_items) {
+			rollback_flag_restores += fmt::format(
+				"UPDATE `item_tier_eligibility` SET `allow_new_grants` = 0\n"
+				" WHERE `item_id` = {} AND `allow_new_grants` = 1\n"
+				"   AND NOT EXISTS (SELECT 1 FROM `item_tier_loot_rules` r\n"
+				"     WHERE r.`item_id` = item_tier_eligibility.`item_id` AND r.`enabled` = 1\n"
+				"       AND NOT EXISTS (SELECT 1 FROM `ph6c_reviewed` e\n"
+				"         WHERE e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`));\n", item_id);
+		}
+	}
+	result.rollback_sql = fmt::format(
+		"-- HEROIC_PHASE6C rollback for this batch only.\n"
+		"-- Guard: every batch row must still exist with recorded rates; any drift\n"
+		"-- stops the script for review (no partial writes).\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n"
+		"CREATE TEMPORARY TABLE `ph6c_expected` (\n"
+		"  `npc_type_id` INT UNSIGNED NOT NULL,\n"
+		"  `item_id` INT UNSIGNED NOT NULL,\n"
+		"  `heroic_bp` INT UNSIGNED NOT NULL,\n"
+		"  `legendary_bp` INT UNSIGNED NOT NULL,\n"
+		"  PRIMARY KEY (`npc_type_id`, `item_id`)\n"
+		") ENGINE=InnoDB;\n"
+		"{}"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_reviewed`;\n"
+		"CREATE TEMPORARY TABLE `ph6c_reviewed` (\n"
+		"  `npc_type_id` INT UNSIGNED NOT NULL,\n"
+		"  `item_id` INT UNSIGNED NOT NULL,\n"
+		"  PRIMARY KEY (`npc_type_id`, `item_id`)\n"
+		") ENGINE=InnoDB;\n"
+		"{}"
+		"DROP PROCEDURE IF EXISTS `ph6c_rollback_guard`;\n"
+		"DELIMITER //\n"
+		"CREATE PROCEDURE `ph6c_rollback_guard`()\n"
+		"BEGIN\n"
+		"    DECLARE drifted INT DEFAULT 0;\n"
+		"    SET drifted = (SELECT COUNT(*) FROM `ph6c_expected` e\n"
+		"                    LEFT JOIN `item_tier_loot_rules` r\n"
+		"                      ON r.`npc_type_id` = e.`npc_type_id` AND r.`item_id` = e.`item_id`\n"
+		"                    WHERE r.`npc_type_id` IS NULL OR r.`heroic_bp` <> e.`heroic_bp` OR r.`legendary_bp` <> e.`legendary_bp`);\n"
+		"    IF drifted > 0 THEN\n"
+		"        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PHASE6C rollback guard: batch rows drifted; stop for review';\n"
+		"    END IF;\n"
+		"END //\n"
+		"DELIMITER ;\n"
+		"CALL `ph6c_rollback_guard`();\n"
+		"DROP PROCEDURE `ph6c_rollback_guard`;\n"
+		"START TRANSACTION;\n"
+		"UPDATE `item_tier_loot_rules` r JOIN `ph6c_expected` e\n"
+		"  ON e.`npc_type_id` = r.`npc_type_id` AND e.`item_id` = r.`item_id`\n"
+		" SET r.`enabled` = 0;\n"
+		"{}\n"
+		"COMMIT;\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_expected`;\n"
+		"DROP TEMPORARY TABLE IF EXISTS `ph6c_reviewed`;\n"
+		"-- Disabled batch rows remain by design; audit before any DELETE.\n",
+		PlannerExpectedTableRows(expected_rows),
+		rollback_reviewed_rows,
+		rollback_flag_restores.empty() ? std::string("-- no item flag flips in this batch\n") : rollback_flag_restores);
+
+	// --- manifest (machine-readable) -----------------------------------------------
+	{
+		nlohmann::json manifest;
+		manifest["schema"] = "heroic_phase6c_manifest/1";
+		manifest["fingerprint"] = request.live_fingerprint;
+		nlohmann::json pairs = nlohmann::json::array();
+		for (const auto& pair : batch) {
+			pairs.push_back({
+				{ "npc_type_id", pair.npc_type_id },
+				{ "item_id", pair.item_id },
+				{ "heroic_bp", pair.heroic_bp },
+				{ "legendary_bp", pair.legendary_bp },
+				{ "original_item_grant", request.live_item_grants.at(pair.item_id) ? 1 : 0 },
+				{ "item_grant_flip", item_flips.count(pair.item_id) != 0 },
+			});
+		}
+		manifest["pairs"] = pairs;
+		nlohmann::json flags = nlohmann::json::array();
+		for (const auto& item_id : flip_items) {
+			flags.push_back({ { "item_id", item_id }, { "from", 0 }, { "to", 1 } });
+		}
+		manifest["changed_flags"] = flags;
+		manifest["counts"] = {
+			{ "new_pairs", batch.size() },
+			{ "unchanged", result.unchanged.size() },
+			{ "skipped", result.skipped.size() },
+			{ "not_approved", result.not_approved.size() },
+		};
+		result.manifest_json = manifest.dump(2) + "\n";
+	}
+
+	result.ok = true;
+	return result;
+}
+
+PlannerLootVerifyResult VerifyPlannerLootBatch(const PlannerLootVerifyRequest& request)
+{
+	PlannerLootVerifyResult result;
+	if (request.expect != "staged" && request.expect != "active") {
+		result.error = "expect must be 'staged' or 'active'";
+		return result;
+	}
+	const bool expect_enabled = request.expect == "active";
+	for (const auto& pair : request.pairs) {
+		const std::string where = fmt::format("pair ({}, {})", pair.npc_type_id, pair.item_id);
+		auto rule = request.live_rules.find({ pair.npc_type_id, pair.item_id });
+		if (rule == request.live_rules.end()) {
+			result.mismatches.push_back(fmt::format("{}: rule row missing", where));
+			continue;
+		}
+		if (rule->second.heroic_bp != pair.heroic_bp || rule->second.legendary_bp != pair.legendary_bp) {
+			result.mismatches.push_back(fmt::format("{}: rates differ (live {}/{}, manifest {}/{})",
+				where, rule->second.heroic_bp, rule->second.legendary_bp, pair.heroic_bp, pair.legendary_bp));
+		}
+		if (rule->second.enabled != expect_enabled) {
+			result.mismatches.push_back(fmt::format("{}: enabled is {}, expected {} ({})",
+				where, rule->second.enabled ? 1 : 0, expect_enabled ? 1 : 0, request.expect));
+		}
+		// Grant state: staged keeps original flags; active applies approved flips.
+		const uint8 expected_grant = pair.item_grant_flip && expect_enabled ? 1 : pair.original_item_grant;
+		auto grants = request.live_item_grants.find(pair.item_id);
+		if (grants == request.live_item_grants.end()) {
+			result.mismatches.push_back(fmt::format("{}: item {} not enrolled", where, pair.item_id));
+		} else if ((grants->second ? 1 : 0) != expected_grant) {
+			result.mismatches.push_back(fmt::format("{}: item grant is {}, expected {}",
+				where, grants->second ? 1 : 0, expected_grant));
+		}
+	}
+	result.ok = result.mismatches.empty();
 	return result;
 }
 

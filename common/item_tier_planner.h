@@ -22,12 +22,15 @@
 #define ITEM_TIER_PLANNER_H
 
 #include "item_tier.h"
+#include "item_tier_loot.h" // ItemTierLootRule / ItemTierLootRules for Phase 6C
 
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
+#include <array>
 
 namespace EQ {
 
@@ -241,6 +244,257 @@ struct PlannerExportResult {
 };
 
 PlannerExportResult GeneratePlannerExportSql(const PlannerExportRequest& request);
+
+// ---------------------------------------------------------------------------
+// Phase 6C: NPC loot pair discovery, profile expansion, reviewed-pair export
+// and verification. Pure functions only -- the CLI feeds loaded rows and the
+// items mapping in, and gets reports, plans and SQL text out. Nothing here
+// touches a database.
+// ---------------------------------------------------------------------------
+
+// Per-path classification mirroring zone/loot.cpp drop semantics. The
+// content filter result is computed by the caller (production
+// WorldContentService); classification itself stays pure.
+enum class PlannerLootPathStatus : uint8 {
+	Verified = 0,        // ordinary local path; guaranteed within its drop rules
+	Conditional,         // fractional chance, table probability or drop limits
+	ZeroChance,          // chance <= 0: never drops
+	ContentRestricted,   // fails production content filtering
+};
+
+const char* PlannerLootPathStatusName(PlannerLootPathStatus status);
+
+// One static loot path for an (npc_type_id, item_id) pair. All path details
+// are retained until after classification -- deduplication never happens
+// here, so a disabled path cannot hide another valid path.
+struct PlannerLootSourcePath {
+	uint32 npc_type_id = 0;
+	uint32 item_id = 0;
+	uint32 lootdrop_id = 0;
+	uint32 loottable_id = 0;
+	double chance = 0.0;        // lootdrop_entries.chance (fractional is meaningful)
+	uint8 probability = 0;      // loottable_entries.probability (100 = always selected)
+	uint8 droplimit = 0;        // loottable_entries.droplimit
+	uint8 mindrop = 0;          // loottable_entries.mindrop
+	uint8 multiplier_min = 0;   // loottable_entries.multiplier_min
+	bool content_ok = false;    // production content filter result for this path
+};
+
+// Classifies one path. Verified requires chance >= 100 with probability 100
+// and no drop limits; anything fractional or limited is Conditional (flagged,
+// never asserted as guaranteed); chance <= 0 never drops; a content-filter
+// failure dominates everything else.
+PlannerLootPathStatus ClassifyPlannerLootPath(const PlannerLootSourcePath& path);
+
+// Effective tier counts per 10,000 selected copies through the Phase 4
+// resolver. Normal is the remainder, including suppressed tier intervals.
+// Conditional on the item dropping -- not per-kill odds.
+struct PlannerTierRateCounts {
+	uint32 normal = 0;
+	uint32 heroic = 0;
+	uint32 legendary = 0;
+};
+
+PlannerTierRateCounts ComputePlannerTierRates(
+	uint32 heroic_bp, uint32 legendary_bp, bool heroic_grant, bool legendary_grant);
+
+// Aggregated candidate: one per exact (npc_type_id, item_id) pair, with every
+// source path retained and the best status across paths (a content-restricted
+// or zero-chance path never hides a valid one).
+struct PlannerNpcPair {
+	uint32 npc_type_id = 0;
+	uint32 item_id = 0;
+	std::vector<PlannerLootSourcePath> paths;
+	uint32 path_count = 0;
+	uint32 verified_count = 0;
+	uint32 conditional_count = 0;
+	uint32 zero_chance_count = 0;
+	uint32 content_restricted_count = 0;
+	PlannerLootPathStatus status = PlannerLootPathStatus::ZeroChance;
+	bool auto_suggest = false; // at least one verified ordinary local path
+
+	// NPC context (review only; unset flags are never read as "regular mob").
+	std::string npc_name;
+	uint8 npc_level = 0;
+	bool raid_target = false;
+	bool rare_spawn = false;
+	std::vector<std::string> spawn_zones; // known spawn zones (review context)
+	bool has_live_spawn = false;
+
+	// Item context.
+	std::string item_name;
+	std::string template_group;
+	char lore_marker = 0;
+	bool enrolled = false;
+	bool item_grants_enabled = false;
+	std::vector<uint8> available_tiers; // tiers defined for the item
+
+	// Current Phase 4 rule state (enabled and disabled rows alike).
+	bool has_rule = false;
+	bool rule_enabled = false;
+	uint32 rule_heroic_bp = 0;
+	uint32 rule_legendary_bp = 0;
+
+	// Effective rates per 10,000 selected copies for the current rule under
+	// the current grant flags (all Normal when there is no rule or grants off).
+	PlannerTierRateCounts effective;
+
+	// Profile expansion (never approved automatically).
+	std::string profile;
+	uint32 proposed_heroic_bp = 0;
+	uint32 proposed_legendary_bp = 0;
+};
+
+// Context for aggregation: metadata, live rules, tier/item grant flags and
+// optional operator profiles. Everything is supplied by the CLI.
+struct PlannerPairContext {
+	std::map<uint32, std::string> npc_names;
+	std::map<uint32, uint8> npc_levels;
+	std::map<uint32, bool> npc_raid_targets;
+	std::map<uint32, bool> npc_rare_spawns;
+	std::map<uint32, std::vector<std::string>> npc_spawn_zones;
+	std::map<uint32, std::string> item_names;
+	std::map<uint32, std::string> item_groups;      // enrolled template group
+	std::map<uint32, char> item_lore_markers;
+	std::map<uint32, bool> item_grants;             // item_id -> allow_new_grants
+	std::map<uint32, std::vector<uint8>> item_tiers; // tiers defined per item
+	std::map<std::pair<uint32, uint32>, ItemTierLootRule> rules; // live rules
+	std::map<uint8, bool> tier_grants;              // tier_id -> allow_new_grants
+
+	// Optional operator profiles: exact npc_type_id -> profile name, and
+	// profile -> (heroic_bp, legendary_bp). Empty means no expansion.
+	std::map<uint32, std::string> npc_profiles;
+	std::map<std::string, std::pair<uint32, uint32>> profile_rates;
+};
+
+// Groups raw paths into one deterministic candidate per exact pair. Input
+// order does not matter: paths are sorted canonically inside each pair and
+// pairs by (npc_type_id, item_id).
+std::vector<PlannerNpcPair> AggregatePlannerLootPairs(
+	std::vector<PlannerLootSourcePath> paths, const PlannerPairContext& context);
+
+// ---------------------------------------------------------------------------
+// Operator profile files (strict CSV; nothing is ever auto-approved).
+// ---------------------------------------------------------------------------
+
+struct PlannerNpcProfileRow {
+	uint32 npc_type_id = 0;
+	std::string profile;
+};
+
+struct PlannerNpcProfileRateRow {
+	std::string profile;
+	uint32 heroic_bp = 0;
+	uint32 legendary_bp = 0;
+};
+
+// Parses "npc_type_id,profile" rows. Exact npc type keys only: wildcard or
+// range tokens (*, all, any, -, 100-200) are rejected. Duplicate npc keys are
+// rejected. Comments (#) and blank lines are skipped.
+bool ParsePlannerNpcProfilesCsv(
+	const std::string& text, std::vector<PlannerNpcProfileRow>& out, std::vector<std::string>& errors);
+
+// Parses "profile,heroic_bp,legendary_bp" rows. Rates are validated with the
+// Phase 4 bounds (0..10000 each, sum <= 10000). Duplicate profiles rejected.
+bool ParsePlannerNpcProfileRatesCsv(
+	const std::string& text, std::vector<PlannerNpcProfileRateRow>& out, std::vector<std::string>& errors);
+
+// ---------------------------------------------------------------------------
+// Reviewed pairs CSV (strict). Decision columns: approved and
+// enable_item_grants, both exactly 0 or 1. Context columns are ignored.
+// ---------------------------------------------------------------------------
+
+struct PlannerReviewedPairRow {
+	uint32 npc_type_id = 0;
+	uint32 item_id = 0;
+	uint32 heroic_bp = 0;
+	uint32 legendary_bp = 0;
+	bool approved = false;
+	bool enable_item_grants = false;
+	int line_number = 0;
+};
+
+bool ParsePlannerReviewedPairsCsv(
+	const std::string& text, std::vector<PlannerReviewedPairRow>& out, std::vector<std::string>& errors);
+
+// ---------------------------------------------------------------------------
+// Loot export (6C): staged/activated rule batches with MariaDB transaction
+// guards. Files only; never applies anything. Existing Phase 4 rules take
+// precedence: identical rows are reported unchanged, differing values are
+// flagged and skipped -- never overwritten.
+// ---------------------------------------------------------------------------
+
+struct PlannerLootExportRequest {
+	// Plan recorded by loot-scan; live values recomputed by the CLI.
+	std::string plan_schema;
+	std::string plan_fingerprint;
+	std::string live_fingerprint;
+	std::vector<PlannerNpcPair> plan_pairs; // from the plan file
+	std::vector<PlannerNpcPair> live_pairs; // fresh re-scan
+
+	std::vector<PlannerReviewedPairRow> reviewed; // parsed reviewed CSV
+	std::vector<ItemTierLootRule> live_rules;     // all rules, enabled and disabled
+	std::map<uint32, bool> live_item_grants;      // enrolled item_id -> allow_new_grants
+	std::map<uint8, bool> tier_grants;            // tier_id -> allow_new_grants
+
+	// Live configuration for whole-ruleset validation through the
+	// production Build and ItemTierLootRules::Build.
+	std::vector<ItemTierRow> tiers;
+	std::vector<ItemTierEligibilityRow> live_eligibility;
+	std::vector<ItemTierModifierRow> live_modifiers;
+	std::vector<ItemTierOverrideRow> live_overrides;
+	ItemTierItemLookup lookup;
+};
+
+struct PlannerLootExportResult {
+	bool ok = false;
+	std::string error;                  // fatal rejection (stale plan, invalid batch)
+	std::vector<std::string> failures;  // fatal per-pair rejections
+	std::vector<std::string> unchanged; // identical existing rules: already present
+	std::vector<std::string> skipped;   // conflicting existing values: flagged, skipped
+	std::vector<std::string> not_approved; // reviewed rows left untouched (approved = 0)
+
+	std::string preflight_sql;
+	std::string stage_sql;
+	std::string activate_sql;
+	std::string postflight_sql;
+	std::string rollback_sql;
+	std::string manifest_json;
+	std::string diff_text;
+
+	std::vector<std::string> changed_flags;  // exact item flag changes (0 -> 1 only)
+	std::vector<std::string> blocked_items;  // cross-NPC blocked activations
+};
+
+PlannerLootExportResult GeneratePlannerLootExportSql(const PlannerLootExportRequest& request);
+
+// ---------------------------------------------------------------------------
+// Loot verify: SELECT-only comparison of a manifest against live rows.
+// Checks database state only, not whether processes reloaded.
+// ---------------------------------------------------------------------------
+
+struct PlannerLootVerifyRequest {
+	std::string expect; // "staged" or "active"
+	struct ManifestPair {
+		uint32 npc_type_id = 0;
+		uint32 item_id = 0;
+		uint32 heroic_bp = 0;
+		uint32 legendary_bp = 0;
+		uint8 original_item_grant = 0;
+		bool item_grant_flip = false;
+	};
+	std::vector<ManifestPair> pairs;
+	std::map<std::pair<uint32, uint32>, ItemTierLootRule> live_rules;
+	std::map<uint32, bool> live_item_grants;
+};
+
+struct PlannerLootVerifyResult {
+	bool ok = false;
+	std::string error;
+	std::vector<std::string> mismatches;
+};
+
+PlannerLootVerifyResult VerifyPlannerLootBatch(const PlannerLootVerifyRequest& request);
 
 } // namespace EQ
 
